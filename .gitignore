@@ -72,3 +72,7 @@ tests/fixtures/llm_traces/live/*.log
 
 # Local test artifacts
 .anvil/
+
+# Runtime MCP / SDD scratch artifacts (local only)
+.playwright-mcp/
+scratch-sdd/
