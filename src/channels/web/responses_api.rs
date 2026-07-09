@@ -72,8 +72,20 @@ use super::platform::state::GatewayState;
 // Constants
 // ---------------------------------------------------------------------------
 
-/// Maximum time to wait for the agent to finish a turn (non-streaming).
-const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Maximum time to wait for the agent to finish a turn (streaming and
+/// non-streaming). Configurable via `GATEWAY_RESPONSES_TIMEOUT_SECS` because
+/// local LLM backends (a cold 27B doing a multi-tool turn) routinely need far
+/// longer than a hosted API's few seconds. Default 600s; clamped to 30..=3600
+/// so a typo can't disable the timeout or make it uselessly short. Read once.
+static RESPONSE_TIMEOUT: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
+    const DEFAULT_SECS: u64 = 600;
+    let secs = std::env::var("GATEWAY_RESPONSES_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(30, 3600))
+        .unwrap_or(DEFAULT_SECS);
+    Duration::from_secs(secs)
+});
 
 /// Prefix for response IDs.
 const RESP_PREFIX: &str = "resp_";
@@ -1453,7 +1465,7 @@ async fn handle_non_streaming(
 
     let mut acc = ResponseAccumulator::new(resp_id, model);
 
-    let result = tokio::time::timeout(RESPONSE_TIMEOUT, async {
+    let result = tokio::time::timeout(*RESPONSE_TIMEOUT, async {
         while let Some(event) = event_stream.next().await {
             if !event_matches_thread(&event, &thread_id) {
                 continue;
@@ -1549,7 +1561,7 @@ async fn streaming_worker(
     let mut acc = ResponseAccumulator::new(resp_id, model);
     let mut message_output_index: Option<usize> = None;
     let mut event_stream = pin!(event_stream);
-    let timeout = tokio::time::sleep(RESPONSE_TIMEOUT);
+    let timeout = tokio::time::sleep(*RESPONSE_TIMEOUT);
     tokio::pin!(timeout);
 
     loop {
