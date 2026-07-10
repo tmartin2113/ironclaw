@@ -4206,6 +4206,7 @@ class RebornWebUiV2LiveQaRunnerTests(unittest.TestCase):
             "qa_10g_slack_last_message_sent",
             "qa_10h_slack_email_hallucination_guard",
             "qa_10i_slack_raw_entity_hygiene",
+            "qa_10j_slack_stale_unavailable_history",
         ]
         seeded_dm_cases = {
             "qa_10a_slack_self_attribution",
@@ -4238,7 +4239,7 @@ class RebornWebUiV2LiveQaRunnerTests(unittest.TestCase):
             self.assertIn(case_name, run_live_qa.QA_SHEET_CASES)
         self.assertEqual(
             [run_live_qa.QA_SHEET_CASES[name]["rows"] for name in qa_10_cases],
-            [["10A"], ["10B"], ["10C"], ["10D"], ["10E"], ["10F"], ["10G"], ["10H"], ["10I"]],
+            [["10A"], ["10B"], ["10C"], ["10D"], ["10E"], ["10F"], ["10G"], ["10H"], ["10I"], ["10J"]],
         )
 
     def test_qa_10_cases_pin_their_audited_failure_asserts(self):
@@ -4307,6 +4308,14 @@ class RebornWebUiV2LiveQaRunnerTests(unittest.TestCase):
                 "<@U",
                 "_name_token_in_text",
             ),
+            run_live_qa.case_qa_10j_slack_stale_unavailable_history: (
+                "Slack tools are unavailable",
+                "_capability_run_statuses",
+                "slack.list_conversations",
+                "completed_before_retry",
+                "no new completed Slack invocation",
+                "_with_page",
+            ),
         }
         for case_fn, needles in pins.items():
             source = inspect.getsource(case_fn)
@@ -4360,6 +4369,7 @@ class RebornWebUiV2LiveQaRunnerTests(unittest.TestCase):
             run_live_qa.case_qa_10g_slack_last_message_sent,
             run_live_qa.case_qa_10h_slack_email_hallucination_guard,
             run_live_qa.case_qa_10i_slack_raw_entity_hygiene,
+            run_live_qa.case_qa_10j_slack_stale_unavailable_history,
         ):
             with self.subTest(case=case_fn.__name__):
                 with patch.dict(os.environ, blank_env, clear=False):
@@ -4627,7 +4637,7 @@ class RebornWebUiV2LiveQaRunnerTests(unittest.TestCase):
 
         selected_cases = run_live_qa._selected_case_names(args)
 
-        self.assertEqual(len(selected_cases), 46)
+        self.assertEqual(len(selected_cases), 47)
         self.assertNotIn("qa_1a_telegram_connect", selected_cases)
         self.assertNotIn("qa_1b_telegram_near_news_chat", selected_cases)
         self.assertNotIn("qa_1c_telegram_near_news_routine", selected_cases)
@@ -4652,6 +4662,7 @@ class RebornWebUiV2LiveQaRunnerTests(unittest.TestCase):
             "qa_10g_slack_last_message_sent",
             "qa_10h_slack_email_hallucination_guard",
             "qa_10i_slack_raw_entity_hygiene",
+            "qa_10j_slack_stale_unavailable_history",
         ):
             self.assertIn(case_name, selected_cases)
 
