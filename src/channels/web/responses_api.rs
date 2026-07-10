@@ -52,7 +52,10 @@ use std::time::Duration;
 use axum::{
     Json,
     extract::{Path, State},
-    http::StatusCode,
+    http::{
+        StatusCode,
+        header::{CONTENT_TYPE, HeaderValue},
+    },
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
@@ -1492,7 +1495,7 @@ async fn handle_streaming(
     model: String,
     thread_id: String,
     user_id: String,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>> + Send>, ApiError> {
+) -> Result<Response, ApiError> {
     let event_stream = state
         .sse
         .subscribe_raw(Some(user_id), false)
@@ -1519,7 +1522,18 @@ async fn handle_streaming(
 
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(Ok::<_, Infallible>);
 
-    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("")))
+    // axum's `Sse::into_response()` hardcodes `content-type: text/event-stream`
+    // with no charset. Overwrite it to declare UTF-8 so clients don't default to
+    // latin-1 and mojibake multi-byte content (defense-in-depth alongside the
+    // pipe-level fix).
+    let mut resp = Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text(""))
+        .into_response();
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    Ok(resp)
 }
 
 /// Background task that reads `AppEvent`s and sends SSE `Event`s to the client.
