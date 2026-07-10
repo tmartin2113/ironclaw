@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::default_planner::DefaultPlanner;
 use crate::family::{ComponentDigest, LoopFamily};
 use crate::planner::AgentLoopPlanner;
-use crate::strategies::DefaultBudgetStrategy;
+use crate::strategies::{DefaultBudgetStrategy, DefaultRecoveryStrategy};
 
 mod subagent;
 
@@ -22,11 +22,11 @@ const DEFAULT_FAMILY_FINGERPRINT: &[u8] = concat!(
     "model:DefaultModelStrategy(primary_or_fallback_index),",
     "batch:DefaultBatchPolicyStrategy(exclusive_sequential),",
     "gate:DefaultGateHandlingStrategy(block),",
-    "recovery:DefaultRecoveryStrategy(max_attempts_per_class=2),",
+    "recovery:DefaultRecoveryStrategy(max_attempts_per_class=2,model_availability_attempts=12),",
     "reply_admission:DefaultReplyAdmissionStrategy(reject_empty_and_provider_transcript_artifacts),",
     "stop:DefaultStopConditionStrategy(window=5,repeat=3,failure_run=3,rejected_reply=invalid_model_output),",
     "drain:DefaultInputDrainStrategy(steering=true,followup=true),",
-    "budget:DefaultBudgetStrategy(iteration_limit=32,wall_clock_limit=none)"
+    "budget:DefaultBudgetStrategy(iteration_limit=1024,wall_clock_limit=none)"
 )
 .as_bytes();
 
@@ -35,8 +35,8 @@ const DEFAULT_FAMILY_FINGERPRINT: &[u8] = concat!(
 /// Update this digest when the default family composition, planner behavior, or
 /// identity schema changes in a replay-relevant way.
 pub const DEFAULT_FAMILY_DIGEST: ComponentDigest = ComponentDigest([
-    0xdd, 0x1f, 0x20, 0xe1, 0x17, 0xde, 0xcb, 0xe2, 0x2d, 0x48, 0x15, 0x8b, 0x05, 0x19, 0x27, 0xc4,
-    0x2f, 0xf6, 0x85, 0xd9, 0x43, 0x27, 0x25, 0x37, 0xe8, 0x38, 0x7c, 0xe6, 0xd1, 0xe5, 0xe7, 0x25,
+    0x9b, 0x6b, 0x42, 0x36, 0x87, 0xdc, 0xbe, 0xe3, 0x5d, 0x5e, 0x4b, 0x5a, 0x41, 0xb4, 0x14, 0xad,
+    0xe3, 0x65, 0x40, 0xd0, 0x5e, 0x85, 0x64, 0xd5, 0x11, 0xfd, 0xbf, 0xf6, 0xab, 0x28, 0x69, 0xbb,
 ]);
 
 /// The default loop family: the text-tool-use baseline.
@@ -51,12 +51,36 @@ pub fn default() -> LoopFamily {
 /// The default loop family with a caller-supplied iteration limit.
 ///
 /// Intended for test and local harnesses that need to exercise the hard budget
-/// path without waiting for the production default of 32 iterations.
+/// path without waiting for the production backstop of 1024 iterations.
 pub fn default_with_iteration_limit(iteration_limit: u32) -> LoopFamily {
-    let planner = DefaultPlanner::compose_default().with_budget(Arc::new(DefaultBudgetStrategy {
-        iteration_limit,
-        wall_clock_limit: None,
-    }));
+    default_with_overrides(Some(iteration_limit), None)
+}
+
+/// The default loop family with optional iteration-limit and model
+/// availability-retry overrides. `None` keeps the production default for that
+/// knob.
+///
+/// The availability override shrinks (or deepens) how long the loop rides out
+/// provider outages before aborting — test harnesses that script provider
+/// failures set it low so a deliberately failed run reaches `Failed` in
+/// seconds instead of retrying for minutes.
+pub fn default_with_overrides(
+    iteration_limit: Option<u32>,
+    model_availability_attempts: Option<u32>,
+) -> LoopFamily {
+    let mut planner = DefaultPlanner::compose_default();
+    if let Some(iteration_limit) = iteration_limit {
+        planner = planner.with_budget(Arc::new(DefaultBudgetStrategy {
+            iteration_limit,
+            wall_clock_limit: None,
+        }));
+    }
+    if let Some(max_model_availability_attempts) = model_availability_attempts {
+        planner = planner.with_recovery(Arc::new(DefaultRecoveryStrategy {
+            max_model_availability_attempts,
+            ..DefaultRecoveryStrategy::default()
+        }));
+    }
     let id = planner.id().clone();
     let version = planner.version().clone();
 
