@@ -1,18 +1,26 @@
 # IronClaw Profile: local
 #
 # Configuration for solo developers working locally.
-# Disables server-oriented gateway and Docker sandbox features while keeping
-# personal-assistant background tasks enabled.
+# Disables the Docker sandbox while keeping personal-assistant background tasks
+# enabled.
 #
 # Usage: set IRONCLAW_PROFILE=local in your environment or .env file.
 #
 # You can override any setting here via ~/.ironclaw/config.toml or
 # environment variables.
+#
+# NOTE: this profile deliberately does NOT set `gateway_enabled`. A profile
+# value overrides DB/env for any field it sets (a non-default profile value
+# beats later layers via merge_non_default), so forcing `gateway_enabled = false`
+# here made the gateway impossible to enable through DB/env/config.toml —
+# contradicting the "you can override any setting" promise above. Leaving it
+# unset lets `gateway_enabled` resolve normally (default true, overridable by
+# DB/env). Set it false in ~/.ironclaw/config.toml or GATEWAY_ENABLED=false if
+# you want the gateway off locally.
 
 database_backend = "libsql"
 
 [channels]
-gateway_enabled = false
 cli_mode = "tui"
 
 [sandbox]
