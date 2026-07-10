@@ -1103,11 +1103,18 @@ async fn async_main() -> anyhow::Result<()> {
             }
         }
 
+        // The gateway URL carries the bearer token. Showing it in full is a
+        // convenience when starting interactively, but as a headless service the
+        // banner is captured by journald — so redact the token unless stdout is a
+        // TTY. The token is always retrievable from GATEWAY_AUTH_TOKEN in the env.
+        let token_display = if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+            gw.auth_token().to_string()
+        } else {
+            "<redacted — see GATEWAY_AUTH_TOKEN in .env>".to_string()
+        };
         gateway_url = Some(format!(
             "http://{}:{}/?token={}",
-            gw_config.host,
-            gw_config.port,
-            gw.auth_token()
+            gw_config.host, gw_config.port, token_display
         ));
 
         tracing::debug!("Web UI: http://{}:{}/", gw_config.host, gw_config.port);
