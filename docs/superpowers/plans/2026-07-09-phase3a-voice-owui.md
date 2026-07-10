@@ -65,7 +65,7 @@ volumes:
 
 services:
   wyoming-faster-whisper:
-    image: rhasspy/wyoming-faster-whisper:latest
+    image: rhasspy/wyoming-whisper:latest
     container_name: wyoming-faster-whisper
     restart: unless-stopped
     command: ["--model", "small-int8", "--language", "en", "--uri", "tcp://0.0.0.0:10300", "--data-dir", "/data"]
