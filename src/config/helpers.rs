@@ -574,6 +574,12 @@ where
 }
 
 /// Resolve a bool with DB > env > default priority.
+///
+/// NOTE: `settings_val` is a plain `bool`, so this cannot distinguish "user set
+/// it to the default value" from "unset". That's fine only when the settings
+/// struct default matches the config default. When the two defaults differ, the
+/// settings default is misread as an explicit override and shadows the env var
+/// — use [`db_first_bool_opt`] with an `Option<bool>` field instead.
 pub(crate) fn db_first_bool(
     settings_val: bool,
     default_val: bool,
@@ -582,6 +588,26 @@ pub(crate) fn db_first_bool(
     if settings_val != default_val {
         warn_if_db_shadows_env(env_key);
         return Ok(settings_val);
+    }
+    parse_bool_env(env_key, default_val)
+}
+
+/// Resolve a bool with DB > env > default priority, where the setting is an
+/// `Option<bool>`: `Some(v)` means the user explicitly persisted `v` (honored);
+/// `None` means unset (falls through to the env var, then `default_val`).
+///
+/// This is the correct primitive when the settings-struct default and the
+/// config default can differ (e.g. `agent.auto_approve_tools`): an unset value
+/// resolves to the config default rather than a persisted settings default
+/// silently overriding it. See the `db_first_bool_opt_*` tests.
+pub(crate) fn db_first_bool_opt(
+    settings_val: Option<bool>,
+    default_val: bool,
+    env_key: &str,
+) -> Result<bool, ConfigError> {
+    if let Some(v) = settings_val {
+        warn_if_db_shadows_env(env_key);
+        return Ok(v);
     }
     parse_bool_env(env_key, default_val)
 }
@@ -944,6 +970,41 @@ mod tests {
         // settings == default → falls back to env
         let result = db_first_bool(false, false, key).expect("should resolve");
         assert!(result, "env should win when settings at default");
+
+        unsafe { std::env::remove_var(key) };
+    }
+
+    #[test]
+    fn db_first_bool_opt_honors_explicit_and_falls_through_when_unset() {
+        // Regression for the auto_approve_tools / use_planning bug: the plain
+        // `db_first_bool` couldn't tell "user set the setting to the settings
+        // default" from "unset", so a settings default that differed from the
+        // config default was misread as an explicit override and permanently
+        // shadowed BOTH the config default and the env var. `db_first_bool_opt`
+        // fixes that with Option semantics.
+        let _guard = lock_env();
+        let key = "IRONCLAW_TEST_DB_FIRST_BOOL_OPT";
+        unsafe { std::env::remove_var(key) }; // env unset
+
+        // Unset (None) + env unset → the config default (true) applies —
+        // it is NOT shadowed by a settings default.
+        assert!(
+            db_first_bool_opt(None, true, key).expect("should resolve"),
+            "unset setting must fall through to the config default"
+        );
+
+        // Unset (None) + env set → env wins.
+        unsafe { std::env::set_var(key, "false") };
+        assert!(
+            !db_first_bool_opt(None, true, key).expect("should resolve"),
+            "unset setting must fall through to the env var"
+        );
+
+        // Explicit Some(_) is honored, overriding both env and config default.
+        assert!(
+            db_first_bool_opt(Some(true), false, key).expect("should resolve"),
+            "an explicit user override must be honored over env/default"
+        );
 
         unsafe { std::env::remove_var(key) };
     }
