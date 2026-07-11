@@ -189,7 +189,7 @@ fn try_parse_user_message(
     };
 
     let raw_text = event.text.as_deref().unwrap_or_default();
-    let (text, thread_ts, trigger) = match kind {
+    let (mut text, thread_ts, trigger) = match kind {
         SlackMessageKind::AppMention => (
             strip_leading_bot_mention(raw_text),
             event.thread_ts.as_deref().or(Some(ts)),
@@ -206,6 +206,15 @@ fn try_parse_user_message(
             ProductTriggerReason::ReplyToBot,
         ),
     };
+
+    // Voice clips arrive with empty text and a Slack-provided transcript on the
+    // file; surface that transcript so the agent understands the spoken content.
+    // Typed text always wins — this only fills an otherwise-empty message.
+    if text.trim().is_empty()
+        && let Some(transcript) = slack_files_transcript(&event.files)
+    {
+        text = transcript;
+    }
 
     let attachments = collect_attachments(&event.files)?;
     let parts = SlackUserMessageParts {
@@ -642,6 +651,42 @@ struct SlackFile {
     mimetype: Option<String>,
     name: Option<String>,
     size: Option<u64>,
+    /// Slack auto-transcribes native voice clips and delivers the transcript as
+    /// metadata here. Used to give the agent the spoken content when the message
+    /// has no typed text. Absent for non-audio files and non-clip uploads.
+    #[serde(default)]
+    transcription: Option<SlackTranscription>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SlackTranscription {
+    #[serde(default)]
+    preview: Option<SlackTranscriptionPreview>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SlackTranscriptionPreview {
+    #[serde(default)]
+    content: Option<String>,
+}
+
+/// First non-empty Slack-provided transcript across a message's files, if any.
+///
+/// Slack transcription is asynchronous: an early event may carry
+/// `status: "processing"` with no preview yet, in which case this returns
+/// `None` and the caller leaves the text empty (unchanged behavior).
+fn slack_files_transcript(files: &Option<Vec<SlackFile>>) -> Option<String> {
+    files.as_deref().unwrap_or_default().iter().find_map(|file| {
+        let content = file
+            .transcription
+            .as_ref()?
+            .preview
+            .as_ref()?
+            .content
+            .as_deref()?
+            .trim();
+        (!content.is_empty()).then(|| content.to_string())
+    })
 }
 
 #[cfg(test)]
@@ -669,6 +714,67 @@ mod tests {
             &installation_id(),
         )
         .expect("parse")
+    }
+
+    #[test]
+    fn voice_clip_transcript_fills_empty_text() {
+        let inbound = parse(serde_json::json!({
+            "type": "event_callback", "team_id": "T123", "event_id": "EvVoice1",
+            "event": {
+                "type": "message", "channel_type": "im", "user": "U123",
+                "channel": "D123", "text": "", "ts": "1710000000.000050",
+                "subtype": "file_share",
+                "files": [{
+                    "id": "F1", "mimetype": "audio/mp4", "name": "clip.mp4", "size": 1234,
+                    "transcription": { "status": "complete",
+                        "preview": { "content": "hey can you check the deploy" } }
+                }]
+            }
+        }));
+        match inbound.payload {
+            ProductInboundPayload::UserMessage(payload) => {
+                assert_eq!(payload.text, "hey can you check the deploy");
+            }
+            other => panic!("expected user message, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn typed_text_wins_over_transcript() {
+        let inbound = parse(serde_json::json!({
+            "type": "event_callback", "team_id": "T123", "event_id": "EvVoice2",
+            "event": {
+                "type": "message", "channel_type": "im", "user": "U123",
+                "channel": "D123", "text": "typed message", "ts": "1710000000.000051",
+                "subtype": "file_share",
+                "files": [{ "id": "F2", "mimetype": "audio/mp4",
+                    "transcription": { "preview": { "content": "spoken words" } } }]
+            }
+        }));
+        match inbound.payload {
+            ProductInboundPayload::UserMessage(payload) => {
+                assert_eq!(payload.text, "typed message");
+            }
+            other => panic!("expected user message, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn processing_transcript_leaves_text_empty() {
+        let inbound = parse(serde_json::json!({
+            "type": "event_callback", "team_id": "T123", "event_id": "EvVoice3",
+            "event": {
+                "type": "message", "channel_type": "im", "user": "U123",
+                "channel": "D123", "text": "", "ts": "1710000000.000052",
+                "subtype": "file_share",
+                "files": [{ "id": "F3", "mimetype": "audio/mp4",
+                    "transcription": { "status": "processing" } }]
+            }
+        }));
+        match inbound.payload {
+            ProductInboundPayload::UserMessage(payload) => assert!(payload.text.is_empty()),
+            other => panic!("expected user message, got {other:?}"),
+        }
     }
 
     #[test]
