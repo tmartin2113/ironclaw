@@ -34,14 +34,14 @@
 **Files:**
 - Modify: `~/tool-integrations/voice/docker-compose.yml` (publish the bridge port)
 
-The bridge listens on container `:8080` but is unpublished; IronClaw runs on the host and cannot reach `voice-bridge:8080`. Publish it to host loopback so `http://127.0.0.1:8080` works (loopback keeps it off the LAN and satisfies the transcription SSRF allowlist).
+The bridge listens on container `:8080` but is unpublished; IronClaw runs on the host and cannot reach `voice-bridge:8080`. Publish it to host loopback so `http://127.0.0.1:8090` works (loopback keeps it off the LAN and satisfies the transcription SSRF allowlist).
 
 - [ ] **Step 1: Add a loopback port publish to the voice-bridge service**
 
 In the `voice-bridge` service, add:
 ```yaml
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8090:8080"
 ```
 
 - [ ] **Step 2: Recreate the bridge and verify from the host**
@@ -49,16 +49,16 @@ In the `voice-bridge` service, add:
 Run:
 ```bash
 cd ~/tool-integrations/voice && docker compose up -d voice-bridge
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/v1/models || true
-ss -tlnp 2>/dev/null | grep 127.0.0.1:8080
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8090/v1/models || true
+ss -tlnp 2>/dev/null | grep 127.0.0.1:8090
 ```
-Expected: the socket is listening on `127.0.0.1:8080`; curl reaches the bridge (any HTTP status, not a connection refusal).
+Expected: the socket is listening on `127.0.0.1:8090`; curl reaches the bridge (any HTTP status, not a connection refusal).
 
 - [ ] **Step 3: Confirm the transcription endpoint shape**
 
 Run (any short wav/ogg for `AUDIO`):
 ```bash
-curl -s -X POST http://127.0.0.1:8080/v1/audio/transcriptions \
+curl -s -X POST http://127.0.0.1:8090/v1/audio/transcriptions \
   -H "Authorization: Bearer local" -F model=whisper-1 -F file=@AUDIO | head
 ```
 Expected: a JSON body with a `text` field. Record the exact request form the bridge accepts (multipart field names) — Task 4's provider must match it. If it differs from OpenAI-Whisper's shape, note it for Task 4's confirm-first.
@@ -77,7 +77,7 @@ git -C ~/tool-integrations/voice commit -m "voice: publish bridge to host loopba
 - Modify: the ironclaw runtime env (`/home/ironclaw/.ironclaw/.env`) — via the deploy env, not committed.
 
 **Interfaces:**
-- Produces: at process start, `Config.transcription.enabled == true` and a provider pointed at `http://127.0.0.1:8080/v1`, so `main.rs` constructs a non-`None` `TranscriptionMiddleware`.
+- Produces: at process start, `Config.transcription.enabled == true` and a provider pointed at `http://127.0.0.1:8090/v1`, so `main.rs` constructs a non-`None` `TranscriptionMiddleware`.
 
 - [ ] **Step 1: Set the transcription env keys**
 
@@ -85,7 +85,7 @@ Add to the ironclaw `.env` (sudo; do NOT print secrets):
 ```
 TRANSCRIPTION_ENABLED=true
 TRANSCRIPTION_PROVIDER=openai
-TRANSCRIPTION_BASE_URL=http://127.0.0.1:8080/v1
+TRANSCRIPTION_BASE_URL=http://127.0.0.1:8090/v1
 TRANSCRIPTION_MODEL=whisper-1
 TRANSCRIPTION_API_KEY=local
 ```
@@ -269,7 +269,7 @@ Expected: all pass; clippy clean; no prod panics.
 ### Task 6: Deploy + end-to-end verification
 
 - [ ] **Step 1:** Rebuild the release binary (`~/.cargo/bin/cargo build --release -p ironclaw`) and redeploy via the existing deploy pattern (backup → stop → install → start → health), then re-clean `target/debug` afterward.
-- [ ] **Step 2:** Ensure the voice-bridge is published to `127.0.0.1:8080` (Task 1) and the `TRANSCRIPTION_*` env is set (Task 2) before the restart.
+- [ ] **Step 2:** Ensure the voice-bridge is published to `127.0.0.1:8090` (Task 1) and the `TRANSCRIPTION_*` env is set (Task 2) before the restart.
 - [ ] **Step 3: Manual e2e:** send a Slack voice message to the bot; confirm the agent responds to its spoken content (check that `content` was transcribed, not the placeholder). If it shows the placeholder, check bridge reachability + the transcription request shape from Task 1 Step 3.
 
 ---

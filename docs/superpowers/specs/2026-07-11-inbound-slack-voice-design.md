@@ -64,12 +64,12 @@ Slack voice message
 ## Components
 
 1. **Networking (infra, no Rust).** Make the bridge reachable from the host —
-   publish it to `127.0.0.1:8080` in the voice compose stack. Loopback keeps it
+   publish it to `127.0.0.1:8090` in the voice compose stack. Loopback keeps it
    off the LAN and satisfies the existing SSRF allowlist.
 
 2. **Config (no Rust).** Enable + point transcription at the bridge:
    `TRANSCRIPTION_ENABLED=true`, `TRANSCRIPTION_PROVIDER=openai`,
-   `TRANSCRIPTION_BASE_URL=http://127.0.0.1:8080/v1`,
+   `TRANSCRIPTION_BASE_URL=http://127.0.0.1:8090/v1`,
    `TRANSCRIPTION_MODEL=whisper-1`, `TRANSCRIPTION_API_KEY=local`. Provider
    construction already exists in `config/transcription.rs`.
 
@@ -110,7 +110,7 @@ turn:
 - The Slack file download uses the existing bot/egress credential; treat it like
   other secrets (no logging, no exposure).
 - `TRANSCRIPTION_BASE_URL` SSRF validation already permits loopback, so the
-  `127.0.0.1:8080` bridge is allowed; do not widen the allowlist.
+  `127.0.0.1:8090` bridge is allowed; do not widen the allowlist.
 - Size-cap the download; reject non-audio mimetypes early.
 
 ## Rollout
