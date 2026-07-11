@@ -107,6 +107,7 @@ mod slack_personal_binding_pairing_serve;
 mod slack_personal_binding_serve;
 #[cfg(feature = "slack-v2-host-beta")]
 pub mod slack_serve;
+pub mod slack_voice_attachments;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 mod trigger_poller;
