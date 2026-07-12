@@ -431,6 +431,38 @@ impl Agent {
     }
 }
 
+/// Decide whether a tool invocation must pause for human approval.
+///
+/// The global `auto_approve_tools` flag exists so non-interactive surfaces
+/// (the Responses API / OWUI, which cannot render an approval prompt) can run
+/// everyday [`ApprovalRequirement::UnlessAutoApproved`] tools without a prompt.
+/// It deliberately does **not** suppress [`ApprovalRequirement::Always`]:
+/// destructive shell, memory-delete, and device-pairing declare `Always`,
+/// which is a hard floor that survives the global flag. `Never` is never
+/// gated.
+///
+/// `is_session_auto_approved` is the per-session pre-approval for the specific
+/// tool (the "always allow this tool" state); it only affects the
+/// `UnlessAutoApproved` tier.
+fn tool_call_needs_approval(
+    requirement: crate::tools::ApprovalRequirement,
+    auto_approve_tools: bool,
+    is_session_auto_approved: bool,
+) -> bool {
+    use crate::tools::ApprovalRequirement;
+    match requirement {
+        ApprovalRequirement::Never => false,
+        // The global flag and per-session pre-approval each suppress this
+        // tier; either one clears it.
+        ApprovalRequirement::UnlessAutoApproved => {
+            !(auto_approve_tools || is_session_auto_approved)
+        }
+        // Hard floor: neither the global flag nor session pre-approval can
+        // clear an `Always` tool (destructive shell, memory-delete, pairing).
+        ApprovalRequirement::Always => true,
+    }
+}
+
 /// Delegate for the chat (dispatcher) context.
 ///
 /// Implements `LoopDelegate` to customize the shared agentic loop for
@@ -1022,20 +1054,23 @@ impl<'a> LoopDelegate for ChatDelegate<'a> {
                 _ => {}
             }
 
-            // Check if tool requires approval
-            if !self.agent.config.auto_approve_tools
-                && let Some(tool) = tool_opt
-            {
+            // Check if tool requires approval.
+            //
+            // `auto_approve_tools` is evaluated inside `tool_call_needs_approval`
+            // rather than as an outer guard, so the `Always` tier is still gated
+            // even when the global flag is on (see the helper's doc comment).
+            if let Some(tool) = tool_opt {
                 use crate::tools::ApprovalRequirement;
                 let requirement = tool.requires_approval(&tc.arguments);
-                let needs_approval = match requirement {
-                    ApprovalRequirement::Never => false,
-                    ApprovalRequirement::UnlessAutoApproved => {
-                        let sess = self.session.lock().await;
-                        !sess.is_tool_auto_approved(&tc.name)
-                    }
-                    ApprovalRequirement::Always => true,
+                let is_session_auto_approved = {
+                    let sess = self.session.lock().await;
+                    sess.is_tool_auto_approved(&tc.name)
                 };
+                let needs_approval = tool_call_needs_approval(
+                    requirement,
+                    self.agent.config.auto_approve_tools,
+                    is_session_auto_approved,
+                );
 
                 if needs_approval {
                     // In non-DM relay channels, auto-deny approval-
@@ -1908,7 +1943,7 @@ mod tests {
     use super::{
         capture_auth_prompt, check_auth_required, extract_auth_prompt, parse_auth_result,
         persist_selected_auth_prompt, resolve_settings_temperature, resolve_temperature_overrides,
-        restore_selected_auth_prompt, selected_model_override,
+        restore_selected_auth_prompt, selected_model_override, tool_call_needs_approval,
     };
     use crate::agent::session::PendingAuthPrompt;
     use crate::generated_images::GeneratedImageSentinel;
@@ -2258,91 +2293,66 @@ mod tests {
     }
 
     #[test]
-    fn test_always_approval_requirement_bypasses_session_auto_approve() {
-        // v1 treats ApprovalRequirement::Always as a per-call floor even when
-        // the session auto-approved set contains the tool.
-        use crate::tools::ApprovalRequirement;
-
-        let mut session = Session::new("user-1");
-        let tool_name = "tool_remove";
-
-        // Manually auto-approve tool_remove in this session
-        session.auto_approve_tool(tool_name);
+    fn always_tier_requires_approval_even_when_auto_approve_tools_enabled() {
+        // The global `auto_approve_tools` flag lets non-interactive surfaces
+        // (Responses API / OWUI) run everyday tools without a prompt. It must
+        // NOT bypass `ApprovalRequirement::Always`: destructive shell,
+        // memory-delete, and device-pairing declare `Always`, which is a hard
+        // floor that survives the global flag AND session pre-approval.
         assert!(
-            session.is_tool_auto_approved(tool_name),
-            "tool should be auto-approved"
-        );
-
-        let always_req = ApprovalRequirement::Always;
-        let requires_approval = match always_req {
-            ApprovalRequirement::Never => false,
-            ApprovalRequirement::UnlessAutoApproved => !session.is_tool_auto_approved(tool_name),
-            ApprovalRequirement::Always => true,
-        };
-
-        assert!(
-            requires_approval,
-            "ApprovalRequirement::Always must require approval even when the tool is auto-approved"
+            tool_call_needs_approval(
+                ApprovalRequirement::Always,
+                /* auto_approve_tools */ true,
+                /* is_session_auto_approved */ true,
+            ),
+            "Always tier must be gated even when auto_approve_tools is on"
         );
     }
 
     #[test]
-    fn test_always_approval_requirement_vs_unless_auto_approved() {
-        // Verify the two requirements behave differently
-        use crate::tools::ApprovalRequirement;
+    fn always_tier_bypasses_session_auto_approve() {
+        // Even without the global flag, per-session pre-approval cannot clear
+        // an `Always` tool.
+        assert!(tool_call_needs_approval(
+            ApprovalRequirement::Always,
+            /* auto_approve_tools */ false,
+            /* is_session_auto_approved */ true,
+        ));
+    }
 
-        let mut session = Session::new("user-2");
-        let tool_name = "http";
+    #[test]
+    fn unless_auto_approved_respects_global_and_session_flags() {
+        // Suppressed by the global flag ...
+        assert!(!tool_call_needs_approval(
+            ApprovalRequirement::UnlessAutoApproved,
+            true,
+            false,
+        ));
+        // ... or by per-session pre-approval ...
+        assert!(!tool_call_needs_approval(
+            ApprovalRequirement::UnlessAutoApproved,
+            false,
+            true,
+        ));
+        // ... but gated when neither is set.
+        assert!(tool_call_needs_approval(
+            ApprovalRequirement::UnlessAutoApproved,
+            false,
+            false,
+        ));
+    }
 
-        // Scenario 1: Tool is auto-approved
-        session.auto_approve_tool(tool_name);
-
-        // UnlessAutoApproved → doesn't require approval if auto-approved
-        let unless_req = ApprovalRequirement::UnlessAutoApproved;
-        let unless_needs = match unless_req {
-            ApprovalRequirement::Never => false,
-            ApprovalRequirement::UnlessAutoApproved => !session.is_tool_auto_approved(tool_name),
-            ApprovalRequirement::Always => true,
-        };
-        assert!(
-            !unless_needs,
-            "UnlessAutoApproved should not need approval when auto-approved"
-        );
-
-        // Always → always requires approval on v1.
-        let always_req = ApprovalRequirement::Always;
-        let always_needs = match always_req {
-            ApprovalRequirement::Never => false,
-            ApprovalRequirement::UnlessAutoApproved => !session.is_tool_auto_approved(tool_name),
-            ApprovalRequirement::Always => true,
-        };
-        assert!(
-            always_needs,
-            "Always must always require approval, even when auto-approved"
-        );
-
-        // Scenario 2: Tool is NOT auto-approved
-        let new_tool = "new_tool";
-        assert!(!session.is_tool_auto_approved(new_tool));
-
-        // UnlessAutoApproved → requires approval
-        let unless_needs = match unless_req {
-            ApprovalRequirement::Never => false,
-            ApprovalRequirement::UnlessAutoApproved => !session.is_tool_auto_approved(new_tool),
-            ApprovalRequirement::Always => true,
-        };
-        assert!(
-            unless_needs,
-            "UnlessAutoApproved should need approval when not auto-approved"
-        );
-
-        // Always → always requires approval on v1.
-        let always_needs = match always_req {
-            ApprovalRequirement::Never => false,
-            ApprovalRequirement::UnlessAutoApproved => !session.is_tool_auto_approved(new_tool),
-            ApprovalRequirement::Always => true,
-        };
-        assert!(always_needs, "Always must always require approval");
+    #[test]
+    fn never_tier_is_never_gated() {
+        for auto in [true, false] {
+            for sess in [true, false] {
+                assert!(!tool_call_needs_approval(
+                    ApprovalRequirement::Never,
+                    auto,
+                    sess
+                ));
+            }
+        }
     }
 
     /// Regression test: `allow_always` stays `false` for intrinsic `Always`
