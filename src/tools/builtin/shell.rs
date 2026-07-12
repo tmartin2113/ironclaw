@@ -353,35 +353,104 @@ fn matches_command_pattern(segment: &str, pattern: &str) -> bool {
 /// prevent false positives like `"makeshutdownscript"` matching `"shutdown"` or
 /// `"lsblk"` matching `"ls"`.
 pub fn classify_command_risk(command: &str) -> RiskLevel {
-    // For pipelines/chains, take the maximum risk across all segments.
-    command
-        .split(['|', '&', ';'])
+    // For pipelines/chains, take the maximum risk across all segments. Split on
+    // shell separators INCLUDING newlines (`\n`/`\r`) so a destructive verb on a
+    // later line is never masked by a benign first line — e.g. `ls\nrm -rf ~`. (C2)
+    let base = command
+        .split(['|', '&', ';', '\n', '\r'])
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|segment| {
-            let seg_lower = segment.to_lowercase();
-            if NEVER_AUTO_APPROVE_PATTERNS
-                .iter()
-                .any(|p| matches_command_pattern(&seg_lower, &p.to_lowercase()))
-            {
-                RiskLevel::High
-            } else if LOW_RISK_PATTERNS
-                .iter()
-                .any(|p| matches_command_pattern(&seg_lower, p))
-            {
-                RiskLevel::Low
-            } else if MEDIUM_RISK_PATTERNS
-                .iter()
-                .any(|p| matches_command_pattern(&seg_lower, p))
-            {
-                RiskLevel::Medium
-            } else {
-                // Unknown commands default to Medium (safer than auto-approving).
-                RiskLevel::Medium
-            }
-        })
+        .map(classify_segment)
         .max()
-        .unwrap_or(RiskLevel::Medium)
+        .unwrap_or(RiskLevel::Medium);
+
+    // Command-substitution (`$(...)`) and backtick contents can hide a
+    // destructive verb from the split above (e.g. `echo $(rm -rf ~)`). Escalate
+    // to High if any substitution contains a never-auto-approve pattern — but
+    // never LOWER the base risk, so a benign substitution isn't over-escalated. (C2)
+    if base != RiskLevel::High && substitution_contains_high_risk(command) {
+        return RiskLevel::High;
+    }
+    base
+}
+
+/// Classify a single already-split command segment (highest-risk-wins priority:
+/// never-auto-approve → High, low-risk → Low, medium/unknown → Medium).
+fn classify_segment(segment: &str) -> RiskLevel {
+    let seg_lower = segment.to_lowercase();
+    if NEVER_AUTO_APPROVE_PATTERNS
+        .iter()
+        .any(|p| matches_command_pattern(&seg_lower, &p.to_lowercase()))
+    {
+        RiskLevel::High
+    } else if LOW_RISK_PATTERNS
+        .iter()
+        .any(|p| matches_command_pattern(&seg_lower, p))
+    {
+        RiskLevel::Low
+    } else if MEDIUM_RISK_PATTERNS
+        .iter()
+        .any(|p| matches_command_pattern(&seg_lower, p))
+    {
+        RiskLevel::Medium
+    } else {
+        // Unknown commands default to Medium (safer than auto-approving).
+        RiskLevel::Medium
+    }
+}
+
+/// Whether any `$(...)` or backtick substitution in `command` contains a
+/// never-auto-approve (High-risk) verb. (C2)
+fn substitution_contains_high_risk(command: &str) -> bool {
+    let mut inner: Vec<String> = Vec::new();
+    collect_substitutions(command, &mut inner);
+    inner
+        .iter()
+        .flat_map(|s| s.split(['|', '&', ';', '\n', '\r']))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|seg| classify_segment(seg) == RiskLevel::High)
+}
+
+/// Append the inner text of every `$(...)` and backtick substitution in
+/// `command` to `out`, recursing into nested `$(...)`. Delimiters are ASCII, so
+/// the byte-index slices always land on char boundaries.
+fn collect_substitutions(command: &str, out: &mut Vec<String>) {
+    let bytes = command.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'$' && bytes[i + 1] == b'(' {
+            let start = i + 2;
+            let mut depth = 1usize;
+            let mut j = start;
+            while j < bytes.len() && depth > 0 {
+                match bytes[j] {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                let inner = &command[start..j - 1]; // between '(' and matching ')'
+                out.push(inner.to_string());
+                collect_substitutions(inner, out);
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    // Backticks: contents of each `...` pair (odd-indexed split parts).
+    let mut segments = command.split('`');
+    let _ = segments.next(); // text before the first backtick
+    let mut inside = true;
+    for seg in segments {
+        if inside {
+            out.push(seg.to_string());
+        }
+        inside = !inside;
+    }
 }
 
 /// Extract the `command` field from a tool-call parameter value.
@@ -1935,6 +2004,48 @@ mod tests {
         assert_eq!(r2, RiskLevel::High); // safety: test code
         let r3 = classify_command_risk("DROP table users;");
         assert_eq!(r3, RiskLevel::High); // safety: test code
+    }
+
+    #[test]
+    fn classify_splits_on_newlines() {
+        // C2: a destructive verb hidden after a newline must not be masked by a
+        // benign first line. The classifier previously split only on | & ; so
+        // `ls\nrm -rf …` classified Low → auto-approved.
+        assert_eq!(
+            classify_command_risk("ls\nrm -rf ~/Documents"),
+            RiskLevel::High // safety: test code
+        );
+        assert_eq!(
+            classify_command_risk("echo start\r\nshutdown -h now"),
+            RiskLevel::High // safety: test code
+        );
+    }
+
+    #[test]
+    fn classify_sees_into_command_substitution() {
+        // C2: destructive verbs inside $(...) or backticks must escalate to High.
+        assert_eq!(
+            classify_command_risk("echo \"done $(rm -rf ~/notes)\""),
+            RiskLevel::High // safety: test code
+        );
+        assert_eq!(
+            classify_command_risk("echo `rm -rf ~/x`"),
+            RiskLevel::High // safety: test code
+        );
+        // Nested substitution is still seen.
+        assert_eq!(
+            classify_command_risk("echo $(echo $(shutdown))"),
+            RiskLevel::High // safety: test code
+        );
+    }
+
+    #[test]
+    fn classify_does_not_over_escalate_benign_substitution() {
+        // A benign substitution must not be pushed to High (no false positive).
+        assert_ne!(
+            classify_command_risk("echo $(date)"),
+            RiskLevel::High // safety: test code
+        );
     }
 
     // ── Sensitive file access tests ──────────────────────────────────
