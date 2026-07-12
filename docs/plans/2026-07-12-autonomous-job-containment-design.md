@@ -39,11 +39,10 @@ So the work is **turn-on + harden + correctly scope + fail-closed**, not build-f
 Autonomous work (`/job`, routines → `full_job`) dispatches to `ContainerJobManager` → `ContainerDelegate` (tools run in-container). The **interactive** path is unchanged: host execution with the `Always`-tier approval gate from `d910a738`. Net: containment where there is no human (autonomous), human approval where there is one (interactive).
 
 ### §2 Containment guarantees
-Already true (assert + regression-test): no docker socket; `no-new-privileges`; FS limited to the validated `/workspace`; per-job creds injected via the orchestrator, never resident.
+Already true (assert + regression-test): no docker socket; `no-new-privileges`; **`cap_drop: ["ALL"]` + `cap_add: ["CHOWN"]`** (verified in `job_manager.rs` HostConfig); tmpfs `/tmp`; memory/cpu limits; FS limited to the validated `/workspace`; per-job creds injected via the orchestrator, never resident.
 
 Add:
-- `cap_drop: ALL` on the worker `HostConfig` (re-add only what a build needs, if any).
-- A **dedicated docker network** for IronClaw services so the worker cannot reach `pg:5432` or neighbor containers on the default bridge.
+- A **dedicated docker network** for the worker (currently `network_mode: "bridge"`) so it cannot reach `pg:5432` or neighbor containers on the default bridge.
 
 Fix (folds in the network HIGH + MED):
 - Rebind the orchestrator API from `0.0.0.0:50051` to the **docker-bridge gateway IP** (`src/orchestrator/api.rs:160-163`). The worker still reaches it via `host.docker.internal` (host-gateway = bridge IP); the LAN cannot reach the credential-injection endpoint.
