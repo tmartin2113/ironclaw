@@ -16,12 +16,16 @@
 | Task 1 — `agent.autonomous_sandbox` flag | ✅ **DONE** (802c1bb0), dormant (default off) |
 | Task 2 — orchestrator bind off 0.0.0.0 | ✅ **DONE** (58e65936), dormant until orchestrator runs |
 | Task 3 — dedicated worker network | ✅ **DONE** (58e65936), dormant until orchestrator runs |
-| Task 4 — autonomous → container routing | ⛔ **BLOCKED — not shipped** (see below) |
-| Task 5 — fail-closed park+notify | ⛔ blocked (depends on Task 4) |
-| Task 6 — egress proxy wiring | ⛔ blocked (depends on Task 4) |
-| Task 7 — integration assertions | ⛔ blocked (needs Docker + orchestrator up) |
+| Task 4 — autonomous → container routing | ✅ **CODE-COMPLETE** (ad387562) — compile-green, clippy-clean, decision matrix unit-tested, gated off |
+| Task 5 — fail-closed park+notify | ✅ **DONE** (ad387562) — `park_autonomous_job`, never host fallback |
+| Task 6 — egress proxy wiring | ◻ optional follow-up (box has no host secrets, so lower priority) |
+| Task 7 — integration assertions | ◑ **containment property FUNCTIONALLY PROVEN** (see below); full agent-loop E2E still needs the orchestrator running |
 
-**Why Task 4 is deliberately not shipped:** discovery (see design §1 / the 07-13 note) found the autonomous scheduler `Worker` path and the `ContainerJobManager` are separate systems, and the scheduler's `jobs` map is built around a host `ScheduledJob { handle, tx }` — a container job has no such local handle. Bridging container jobs into the scheduler's tracking/concurrency/lifecycle is an **unresolved design decision**. I chose not to write it blind into the core job loop.
+**Design blocker RESOLVED (07-13):** the scheduler `jobs` map is built around a host `ScheduledJob { handle, tx }`; a container job has no local handle. Solution: wrap the container job in a **local supervisor task** that presents the same `ScheduledJob` shape — so concurrency counting, per-job cleanup (`handle.is_finished()`), listing, and stop all work unchanged. Implemented in `spawn_container_supervisor` (create_job → poll `get_handle` until terminal → finalize `JobState`; Stop → stop_job+cleanup). Flag defaults off → host path byte-identical.
+
+**Containment FUNCTIONALLY PROVEN (07-13):** ran `ironclaw-worker:latest` with the exact hardened HostConfig (`--cap-drop ALL --security-opt no-new-privileges --user 1000 --network ironclaw-jobs -v ws:/workspace`). A destructive `rm -rf /workspace` inside: wiped only the disposable workspace; host `.env`/master key **invisible** (No such file), host `/home/prime` **invisible**, **no docker socket**, no sudo, non-root; host sentinel outside the workspace **survived**, host `.env` **untouched**. Blast radius = the box, as designed.
+
+**Still remaining for full activation:** end-to-end test of the *routing* (dispatch an autonomous job → supervisor → worker runs the agent loop → completes) needs the orchestrator running (`sandbox.enabled`) so the worker can call back for LLM/creds. That's an operational standup, not more core code.
 
 **CORRECTION (2026-07-13): functional testing IS achievable on this box** — an earlier claim that it "can't be verified here" was too strong. Docker works; `ironclaw-worker:latest` is now **BUILT + verified** via a host-binary bake (`scratchpad/worker-build/Dockerfile`, base `ubuntu:24.04` to match the host's glibc 2.39 — the stock `Dockerfile.worker` compiles inside `bookworm` only to get bookworm's glibc; the bake skips the OOM-risk cold `cargo build`). The baked binary runs in-container (`ironclaw 0.29.1`). So the remaining work to *finish + test* Task 4 is: (1) resolve the scheduler↔container tracking design, (2) write the routing (TDD against the now-available worker image), (3) run the orchestrator + enable the flag, (4) integration-test. The only genuine hardware caveat is that a *cold* from-scratch image/integration-test compile is OOM-risky (mitigated by the bake + release-mode host builds; further eased once the box gets more RAM).
 
