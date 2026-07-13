@@ -1407,6 +1407,7 @@ async fn async_main() -> anyhow::Result<()> {
         retriever,
         embeddings: components.embeddings.clone(),
         retrieval: config.retrieval.clone(),
+        container_job_manager: container_job_manager.clone(),
     };
 
     let channels_for_warnings = Arc::clone(&channels);

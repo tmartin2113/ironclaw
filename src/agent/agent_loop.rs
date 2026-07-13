@@ -534,6 +534,10 @@ pub struct AgentDeps {
     pub embeddings: Option<Arc<dyn ironclaw_embeddings::EmbeddingProvider>>,
     /// Resolved retrieval config (enabled flag, top_k, min_score, core set).
     pub retrieval: crate::config::RetrievalConfig,
+    /// Container job manager, wired when the sandbox/orchestrator path is
+    /// active. Enables `agent.autonomous_sandbox` routing; `None` = autonomous
+    /// jobs run on the host.
+    pub container_job_manager: Option<Arc<crate::orchestrator::job_manager::ContainerJobManager>>,
 }
 
 /// The main agent that coordinates all components.
@@ -652,6 +656,9 @@ impl Agent {
                     client_store: em.mcp_client_store(),
                 });
             scheduler.set_mcp_deps(caller, channels.inject_sender());
+        }
+        if let Some(ref jm) = deps.container_job_manager {
+            scheduler.set_container_job_manager(Arc::clone(jm));
         }
         let scheduler = Arc::new(scheduler);
 
@@ -2696,6 +2703,7 @@ mod tests {
             retriever: None,
             embeddings: None,
             retrieval: Default::default(),
+            container_job_manager: None,
         };
 
         Agent::new(

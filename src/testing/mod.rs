@@ -398,6 +398,7 @@ impl TestHarnessBuilder {
             retriever: None,
             embeddings: None,
             retrieval: Default::default(),
+            container_job_manager: None,
         };
 
         TestHarness {

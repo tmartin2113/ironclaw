@@ -20,6 +20,9 @@ use crate::tools::{
     ApprovalContext, ToolRegistry, autonomous_allowed_tool_names, autonomous_unavailable_error,
     prepare_tool_params,
 };
+use crate::orchestrator::job_manager::{
+    ContainerJobManager, ContainerState, JobCreationParams, JobMode,
+};
 use crate::worker::job::{Worker, WorkerDeps};
 use crate::worker::mcp_job::{McpCaller, McpJobDeps, McpJobSpec, run_mcp_job};
 use ironclaw_llm::LlmProvider;
@@ -58,6 +61,33 @@ pub struct SchedulerDeps {
     pub hooks: Arc<HookRegistry>,
 }
 
+/// How an autonomous job should execute.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ContainerDecision {
+    /// Run on the host, in-process (current behavior; `autonomous_sandbox` off).
+    HostAllowed,
+    /// Route into a worker container (containment on).
+    Containerize,
+    /// Containment is required but no worker manager is available — the job
+    /// MUST NOT fall back to host execution; park it (fail-closed).
+    MustParkFailClosed,
+}
+
+/// Decide how an autonomous job runs. Fail-closed: `autonomous_sandbox` with no
+/// container manager parks the job rather than running it unsandboxed.
+pub(crate) fn should_containerize_autonomous(
+    autonomous_sandbox: bool,
+    has_manager: bool,
+) -> ContainerDecision {
+    if !autonomous_sandbox {
+        ContainerDecision::HostAllowed
+    } else if has_manager {
+        ContainerDecision::Containerize
+    } else {
+        ContainerDecision::MustParkFailClosed
+    }
+}
+
 /// Schedules and manages parallel job execution.
 pub struct Scheduler {
     config: AgentConfig,
@@ -83,6 +113,9 @@ pub struct Scheduler {
     /// Injection channel into the agent loop — how a finished MCP job resumes
     /// the originating thread. Same `mpsc::Sender` the channels feed.
     inject_tx: Option<mpsc::Sender<IncomingMessage>>,
+    /// Container job manager for autonomous-sandbox routing. `None` = not wired
+    /// (autonomous jobs run on the host). Set via `set_container_job_manager`.
+    container_job_manager: Option<Arc<ContainerJobManager>>,
     /// Running jobs (main LLM-driven jobs).
     jobs: Arc<RwLock<HashMap<Uuid, ScheduledJob>>>,
     /// Running sub-tasks (tool executions, background tasks).
@@ -112,6 +145,7 @@ impl Scheduler {
             runtime_policy: None,
             mcp_caller: None,
             inject_tx: None,
+            container_job_manager: None,
             jobs: Arc::new(RwLock::new(HashMap::new())),
             subtasks: Arc::new(RwLock::new(HashMap::new())),
         }
@@ -120,6 +154,12 @@ impl Scheduler {
     /// Set the SSE manager for live job event streaming.
     pub fn set_sse_sender(&mut self, sse: Arc<crate::channels::web::sse::SseManager>) {
         self.sse_tx = Some(sse);
+    }
+
+    /// Wire the container job manager so autonomous jobs are routed into a
+    /// worker container when `agent.autonomous_sandbox` is enabled.
+    pub fn set_container_job_manager(&mut self, mgr: Arc<ContainerJobManager>) {
+        self.container_job_manager = Some(mgr);
     }
 
     /// Wire the dependencies MCP background jobs need: the `McpCaller` that
@@ -386,41 +426,62 @@ impl Scheduler {
                     reason: s,
                 })?;
 
-            // Create worker channel
-            let (tx, rx) = mpsc::channel(16);
+            // Route: host (default) vs contained worker container vs
+            // fail-closed park (containment required but unavailable).
+            match should_containerize_autonomous(
+                self.config.autonomous_sandbox,
+                self.container_job_manager.is_some(),
+            ) {
+                ContainerDecision::HostAllowed => {
+                    // Create worker channel
+                    let (tx, rx) = mpsc::channel(16);
 
-            // Create worker with shared dependencies
-            let deps = WorkerDeps {
-                context_manager: self.context_manager.clone(),
-                llm: self.llm.clone(),
-                safety: self.safety.clone(),
-                tools: self.tools.clone(),
-                store: self.store.clone(),
-                hooks: self.hooks.clone(),
-                timeout: self.config.job_timeout,
-                use_planning: self.config.use_planning,
-                sse_tx: self.sse_tx.clone(),
-                approval_context,
-                http_interceptor: self.http_interceptor.clone(),
-                multi_tenant: self.config.multi_tenant,
-                runtime_policy: self.runtime_policy.clone(),
-            };
-            let worker = Worker::new(job_id, deps);
+                    // Create worker with shared dependencies
+                    let deps = WorkerDeps {
+                        context_manager: self.context_manager.clone(),
+                        llm: self.llm.clone(),
+                        safety: self.safety.clone(),
+                        tools: self.tools.clone(),
+                        store: self.store.clone(),
+                        hooks: self.hooks.clone(),
+                        timeout: self.config.job_timeout,
+                        use_planning: self.config.use_planning,
+                        sse_tx: self.sse_tx.clone(),
+                        approval_context,
+                        http_interceptor: self.http_interceptor.clone(),
+                        multi_tenant: self.config.multi_tenant,
+                        runtime_policy: self.runtime_policy.clone(),
+                    };
+                    let worker = Worker::new(job_id, deps);
 
-            // Spawn worker task
-            let handle = tokio::spawn(async move {
-                if let Err(e) = worker.run(rx).await {
-                    tracing::error!("Worker for job {} failed: {}", job_id, e);
+                    // Spawn worker task
+                    let handle = tokio::spawn(async move {
+                        if let Err(e) = worker.run(rx).await {
+                            tracing::error!("Worker for job {} failed: {}", job_id, e);
+                        }
+                    });
+
+                    // Start the worker
+                    if tx.send(WorkerMessage::Start).await.is_err() {
+                        tracing::error!(job_id = %job_id, "Worker died before receiving Start message");
+                    }
+
+                    // Insert while still holding the write lock
+                    jobs.insert(job_id, ScheduledJob { handle, tx });
                 }
-            });
-
-            // Start the worker
-            if tx.send(WorkerMessage::Start).await.is_err() {
-                tracing::error!(job_id = %job_id, "Worker died before receiving Start message");
+                ContainerDecision::Containerize => {
+                    // Run inside a worker container behind a local supervisor
+                    // task that presents the same ScheduledJob shape.
+                    let scheduled = self.spawn_container_supervisor(job_id).await?;
+                    jobs.insert(job_id, scheduled);
+                }
+                ContainerDecision::MustParkFailClosed => {
+                    // Do NOT run unsandboxed. Release the lock and park.
+                    drop(jobs);
+                    self.park_autonomous_job(job_id).await;
+                    return Ok(());
+                }
             }
-
-            // Insert while still holding the write lock
-            jobs.insert(job_id, ScheduledJob { handle, tx });
         }
 
         // Cleanup task for this job to avoid capacity leaks
@@ -446,6 +507,140 @@ impl Scheduler {
 
         tracing::info!("Scheduled job {} for execution", job_id);
         Ok(())
+    }
+
+    /// Fail-closed handling: an autonomous job requires containment but no
+    /// worker manager is available. It must NOT run on the host — mark it
+    /// Failed with a clear reason and log for the operator.
+    async fn park_autonomous_job(&self, job_id: Uuid) {
+        tracing::warn!(
+            job_id = %job_id,
+            "autonomous_sandbox is on but no container manager is wired — parking job (fail-closed; NOT run on host)"
+        );
+        let _ = self
+            .context_manager
+            .update_context(job_id, |c| {
+                c.transition_to(
+                    JobState::Failed,
+                    Some(
+                        "parked: autonomous containment required but no sandbox is available"
+                            .to_string(),
+                    ),
+                )
+            })
+            .await;
+    }
+
+    /// Run an autonomous job inside a worker container behind a local
+    /// supervisor task. The supervisor presents the same
+    /// `ScheduledJob { handle, tx }` shape as a host worker, so the scheduler's
+    /// concurrency counting, per-job cleanup, listing, and stop all work
+    /// unchanged — the container just runs behind a task that looks like a
+    /// worker. Only reached when a container manager is present (the decision
+    /// helper guarantees it).
+    async fn spawn_container_supervisor(&self, job_id: Uuid) -> Result<ScheduledJob, JobError> {
+        let ctx = match self.context_manager.get_context(job_id).await {
+            Ok(c) => c,
+            Err(_) => return Err(JobError::NotFound { id: job_id }),
+        };
+        let description = ctx.description.clone();
+        let user_id = ctx.user_id.clone();
+
+        // Per-job workspace under ~/.ironclaw/projects/<user>/<job_id>/ — the
+        // only host path the container bind-mounts.
+        let workspace = crate::bootstrap::ironclaw_base_dir()
+            .join("projects")
+            .join(&user_id)
+            .join(job_id.to_string());
+        std::fs::create_dir_all(&workspace).map_err(|e| JobError::ContextError {
+            id: job_id,
+            reason: format!("create workspace {}: {e}", workspace.display()),
+        })?;
+
+        let manager = Arc::clone(
+            self.container_job_manager
+                .as_ref()
+                .ok_or(JobError::NotFound { id: job_id })?,
+        );
+        let context_manager = self.context_manager.clone();
+        let (tx, mut rx) = mpsc::channel::<WorkerMessage>(16);
+
+        let handle = tokio::spawn(async move {
+            // Launch the container job.
+            if let Err(e) = manager
+                .create_job(
+                    job_id,
+                    &description,
+                    Some(workspace),
+                    JobMode::Worker,
+                    JobCreationParams {
+                        credential_grants: Vec::new(),
+                        mcp_servers: None,
+                        max_iterations: None,
+                        acp_agent: None,
+                        master_mcp_config: None,
+                    },
+                )
+                .await
+            {
+                tracing::error!(job_id = %job_id, "container job create failed: {e}");
+                let _ = context_manager
+                    .update_context(job_id, |c| {
+                        c.transition_to(
+                            JobState::Failed,
+                            Some(format!("container create failed: {e}")),
+                        )
+                    })
+                    .await;
+                return;
+            }
+
+            // Supervise: poll for a terminal container state, or handle Stop.
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                tokio::select! {
+                    msg = rx.recv() => match msg {
+                        Some(WorkerMessage::Stop) | None => {
+                            let _ = manager.stop_job(job_id).await;
+                            manager.cleanup_job(job_id).await;
+                            break;
+                        }
+                        // Ping/Start/UserMessage are no-ops for container jobs.
+                        _ => {}
+                    },
+                    _ = ticker.tick() => match manager.get_handle(job_id).await {
+                        Some(h)
+                            if matches!(
+                                h.state,
+                                ContainerState::Stopped | ContainerState::Failed
+                            ) =>
+                        {
+                            let final_state = if matches!(h.state, ContainerState::Failed) {
+                                JobState::Failed
+                            } else {
+                                JobState::Completed
+                            };
+                            let _ = context_manager
+                                .update_context(job_id, |c| {
+                                    c.transition_to(
+                                        final_state,
+                                        Some("container job finished".to_string()),
+                                    )
+                                })
+                                .await;
+                            manager.cleanup_job(job_id).await;
+                            break;
+                        }
+                        // Handle gone → nothing to supervise.
+                        None => break,
+                        // Creating/Running → keep polling.
+                        _ => {}
+                    },
+                }
+            }
+        });
+
+        Ok(ScheduledJob { handle, tx })
     }
 
     /// Schedule a sub-task from within a worker.
@@ -833,6 +1028,29 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autonomous_routing_decision_matrix() {
+        // Flag off → host path, regardless of manager (back-compat).
+        assert_eq!(
+            should_containerize_autonomous(false, false),
+            ContainerDecision::HostAllowed
+        );
+        assert_eq!(
+            should_containerize_autonomous(false, true),
+            ContainerDecision::HostAllowed
+        );
+        // Flag on + manager present → containerize.
+        assert_eq!(
+            should_containerize_autonomous(true, true),
+            ContainerDecision::Containerize
+        );
+        // Flag on + NO manager → fail-closed park (must never run on host).
+        assert_eq!(
+            should_containerize_autonomous(true, false),
+            ContainerDecision::MustParkFailClosed
+        );
+    }
     use crate::config::SafetyConfig;
     use crate::tools::{ApprovalRequirement, Tool, ToolError, ToolOutput};
     use ironclaw_llm::{

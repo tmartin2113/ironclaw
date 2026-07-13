@@ -3264,6 +3264,7 @@ mod tests {
             retriever: None,
             embeddings: None,
             retrieval: Default::default(),
+            container_job_manager: None,
         };
 
         let agent = Agent::new(
@@ -3761,6 +3762,7 @@ mod tests {
             retriever: None,
             embeddings: None,
             retrieval: Default::default(),
+            container_job_manager: None,
         };
         let agent = Agent::new(
             AgentConfig {
@@ -3849,6 +3851,7 @@ mod tests {
             retriever: None,
             embeddings: None,
             retrieval: Default::default(),
+            container_job_manager: None,
         };
         let agent = Agent::new(
             AgentConfig {
@@ -4702,6 +4705,7 @@ mod tests {
             retriever: None,
             embeddings: None,
             retrieval: Default::default(),
+            container_job_manager: None,
         };
 
         let agent = Agent::new(
