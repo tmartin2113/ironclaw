@@ -107,6 +107,11 @@ pub struct ContainerJobConfig {
     pub claude_code_enabled: bool,
     /// Whether ACP agent mode is available (from ACP_ENABLED).
     pub acp_enabled: bool,
+    /// Docker network the worker containers attach to. A dedicated network
+    /// (not the default `bridge`) isolates workers from `pg`/neighbor
+    /// containers. Workers still reach the orchestrator via
+    /// `host.docker.internal`.
+    pub network_name: String,
 }
 
 impl Default for ContainerJobConfig {
@@ -127,6 +132,7 @@ impl Default for ContainerJobConfig {
             mcp_per_job_enabled: false,
             claude_code_enabled: false,
             acp_enabled: false,
+            network_name: "ironclaw-jobs".to_string(),
         }
     }
 }
@@ -420,6 +426,26 @@ impl ContainerJobManager {
         // Connect to Docker (reuses cached connection)
         let docker = self.docker().await?;
 
+        // Ensure the dedicated worker network exists (isolates workers from the
+        // default bridge so a compromised worker can't reach pg/neighbor
+        // containers). Idempotent — created once, reused thereafter.
+        if docker
+            .inspect_network::<String>(&self.config.network_name, None)
+            .await
+            .is_err()
+        {
+            docker
+                .create_network(bollard::network::CreateNetworkOptions {
+                    name: self.config.network_name.clone(),
+                    ..Default::default()
+                })
+                .await
+                .map_err(|e| OrchestratorError::ContainerCreationFailed {
+                    job_id,
+                    reason: format!("create_network({}): {e}", self.config.network_name),
+                })?;
+        }
+
         // Build container configuration
         // Use host.docker.internal on all platforms — the extra_hosts mapping
         // below resolves it to the actual host IP via Docker's host-gateway.
@@ -527,7 +553,7 @@ impl ContainerJobManager {
             binds: if binds.is_empty() { None } else { Some(binds) },
             memory: Some((memory_mb * 1024 * 1024) as i64),
             cpu_shares: Some(self.config.cpu_shares as i64),
-            network_mode: Some("bridge".to_string()),
+            network_mode: Some(self.config.network_name.clone()),
             extra_hosts: Some(vec!["host.docker.internal:host-gateway".to_string()]),
             cap_drop: Some(vec!["ALL".to_string()]),
             cap_add: Some(vec!["CHOWN".to_string()]),
@@ -964,6 +990,13 @@ async fn generate_worker_mcp_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_uses_dedicated_network_not_default_bridge() {
+        let cfg = ContainerJobConfig::default();
+        assert_eq!(cfg.network_name, "ironclaw-jobs");
+        assert_ne!(cfg.network_name, "bridge", "workers must not share the default bridge");
+    }
 
     #[test]
     fn test_container_job_config_default() {

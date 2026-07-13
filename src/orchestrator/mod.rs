@@ -129,6 +129,7 @@ pub async fn setup_orchestrator(
                 .unwrap_or(false),
             claude_code_enabled: config.claude_code.enabled,
             acp_enabled: config.acp.enabled,
+            network_name: "ironclaw-jobs".to_string(),
         };
         let jm = Arc::new(ContainerJobManager::new(job_config, token_store.clone()));
 

@@ -113,6 +113,22 @@ impl OrchestratorState {
     }
 }
 
+/// Resolve the orchestrator's bind address. On Linux, bind the docker-bridge
+/// gateway IP (reachable by worker containers via `host.docker.internal`) —
+/// NOT `0.0.0.0`, which would expose the credential-injection API to the LAN.
+/// Override with `ORCHESTRATOR_BIND_IP`. Non-Linux binds loopback.
+fn orchestrator_bind_addr(port: u16) -> std::net::SocketAddr {
+    if cfg!(target_os = "linux") {
+        let ip = std::env::var("ORCHESTRATOR_BIND_IP")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| std::net::IpAddr::from([172, 17, 0, 1]));
+        std::net::SocketAddr::new(ip, port)
+    } else {
+        std::net::SocketAddr::from(([127, 0, 0, 1], port))
+    }
+}
+
 /// The orchestrator's internal API server.
 pub struct OrchestratorApi;
 
@@ -157,11 +173,7 @@ impl OrchestratorApi {
         port: u16,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let router = Self::router(state);
-        let addr = if cfg!(target_os = "linux") {
-            std::net::SocketAddr::from(([0, 0, 0, 0], port))
-        } else {
-            std::net::SocketAddr::from(([127, 0, 0, 1], port))
-        };
+        let addr = orchestrator_bind_addr(port);
 
         tracing::info!("Orchestrator internal API listening on {}", addr);
 
@@ -602,6 +614,19 @@ mod tests {
     use crate::testing::StubLlm;
 
     use super::*;
+
+    #[test]
+    fn orchestrator_bind_is_not_all_interfaces() {
+        // Must not bind 0.0.0.0 — that exposes the credential-injection API to
+        // the LAN. Worker containers reach it via host.docker.internal.
+        let addr = orchestrator_bind_addr(50051);
+        assert_ne!(
+            addr.ip(),
+            std::net::IpAddr::from([0, 0, 0, 0]),
+            "orchestrator API must not bind all interfaces"
+        );
+        assert_eq!(addr.port(), 50051);
+    }
 
     fn test_state() -> OrchestratorState {
         let token_store = TokenStore::new();
