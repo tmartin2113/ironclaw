@@ -8,6 +8,25 @@
 
 **Tech Stack:** Rust, tokio, bollard (Docker), axum (orchestrator API), Postgres/libSQL settings store.
 
+## STATUS (2026-07-13)
+
+| Task | State |
+|---|---|
+| C2 shell-classifier fix (prereq, separate) | ✅ **DONE + DEPLOYED-LIVE** (commit d07f3264, live 783d8af3) |
+| Task 1 — `agent.autonomous_sandbox` flag | ✅ **DONE** (802c1bb0), dormant (default off) |
+| Task 2 — orchestrator bind off 0.0.0.0 | ✅ **DONE** (58e65936), dormant until orchestrator runs |
+| Task 3 — dedicated worker network | ✅ **DONE** (58e65936), dormant until orchestrator runs |
+| Task 4 — autonomous → container routing | ⛔ **BLOCKED — not shipped** (see below) |
+| Task 5 — fail-closed park+notify | ⛔ blocked (depends on Task 4) |
+| Task 6 — egress proxy wiring | ⛔ blocked (depends on Task 4) |
+| Task 7 — integration assertions | ⛔ blocked (needs Docker + orchestrator up) |
+
+**Why Task 4 is deliberately not shipped:** discovery (see design §1 / the 07-13 note) found the autonomous scheduler `Worker` path and the `ContainerJobManager` are separate systems, and the scheduler's `jobs` map is built around a host `ScheduledJob { handle, tx }` — a container job has no such local handle. Bridging container jobs into the scheduler's tracking/concurrency/lifecycle is an **unresolved design decision**, and none of the routing can be **functionally verified on this box** (the orchestrator + `ironclaw-worker` image are dormant; integration tests need Docker and are OOM-gated). Shipping compile-green-but-untested routing into the live autonomous job loop — even gated off — would be a guess in the core scheduler. Deferred to a pass that can stand up the orchestrator and integration-test it.
+
+**Net effect on C1:** the newline/substitution bypass (C2) is closed live; the containment *substrate* (network hardening + flag) is built. The actual autonomous-job containment (routing jobs into the disposable worker container) remains **open** pending the integration work above.
+
+---
+
 ## Global Constraints
 
 - **Build/test in RELEASE mode** to reuse the dependency cache and avoid OOM: `CARGO_BUILD_JOBS=6 cargo test --release --lib -- <name>`. Never run a full debug `cargo test` on this box.
