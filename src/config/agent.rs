@@ -47,6 +47,11 @@ pub struct AgentConfig {
     /// Enable engine v2 routing (Strategy C parallel deployment).
     /// Set via `ENGINE_V2=true` env var or programmatically in tests.
     pub engine_v2: bool,
+    /// Route autonomous jobs (background `/job` + routines→`full_job`) through
+    /// the container worker instead of the host. Fail-closed: when set but no
+    /// container manager is available, such jobs park instead of running on the
+    /// host. Independent of the interactive `sandbox.enabled` guard.
+    pub autonomous_sandbox: bool,
 }
 
 impl AgentConfig {
@@ -75,6 +80,7 @@ impl AgentConfig {
             max_llm_concurrent_per_user: None,
             max_jobs_concurrent_per_user: None,
             engine_v2: false,
+            autonomous_sandbox: false,
         }
     }
 
@@ -157,6 +163,11 @@ impl AgentConfig {
             max_llm_concurrent_per_user: parse_option_env("TENANT_MAX_LLM_CONCURRENT")?,
             max_jobs_concurrent_per_user: parse_option_env("TENANT_MAX_JOBS_CONCURRENT")?,
             engine_v2: parse_bool_env("ENGINE_V2", false)?,
+            autonomous_sandbox: db_first_bool_opt(
+                settings.agent.autonomous_sandbox,
+                false, // default when unset: off (autonomous jobs unchanged)
+                "AUTONOMOUS_SANDBOX",
+            )?,
         })
     }
 }
@@ -179,5 +190,22 @@ mod tests {
         let settings = Settings::default(); // default is "UTC"
         let config = AgentConfig::resolve(&settings).expect("resolve");
         assert_eq!(config.default_timezone, "UTC");
+    }
+
+    #[test]
+    fn autonomous_sandbox_defaults_off_and_reads_db() {
+        // Unset → off (secure default: autonomous jobs keep current behavior).
+        let config = AgentConfig::resolve(&Settings::default()).expect("resolve");
+        assert!(
+            !config.autonomous_sandbox,
+            "autonomous_sandbox must default off"
+        );
+
+        // DB Some(true) enables it (DB-first, independent of the interactive
+        // sandbox.enabled guard).
+        let mut settings = Settings::default();
+        settings.agent.autonomous_sandbox = Some(true);
+        let config = AgentConfig::resolve(&settings).expect("resolve");
+        assert!(config.autonomous_sandbox, "DB setting should enable it");
     }
 }

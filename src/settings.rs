@@ -638,6 +638,13 @@ pub struct AgentSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_approve_tools: Option<bool>,
 
+    /// Run autonomous jobs (background `/job` + routines→`full_job`) inside the
+    /// container worker instead of on the host. Independent of the interactive
+    /// `sandbox.enabled` guard. `None` = unset (resolve via `AUTONOMOUS_SANDBOX`
+    /// / the config default of off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomous_sandbox: Option<bool>,
+
     /// Default timezone for new sessions (IANA name, e.g. "America/New_York").
     #[serde(default = "default_timezone")]
     pub default_timezone: String,
@@ -700,6 +707,7 @@ impl Default for AgentSettings {
             session_idle_timeout_secs: default_session_idle_timeout(),
             max_tool_iterations: default_max_tool_iterations(),
             auto_approve_tools: None,
+            autonomous_sandbox: None,
             default_timezone: default_timezone(),
             max_tokens_per_job: 0,
         }
