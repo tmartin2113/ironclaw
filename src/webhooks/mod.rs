@@ -259,13 +259,15 @@ async fn validate_webhook_auth(
         );
     };
 
-    // Require at least one authentication mechanism to be configured.
+    // Fail closed: an unauthenticated webhook must never be accepted. If no
+    // verification mechanism (shared secret, Ed25519 signature, or HMAC) is
+    // configured, refuse the request rather than allowing it through.
     if cfg.secret_name.is_none()
         && cfg.signature_key_secret_name.is_none()
         && cfg.hmac_secret_name.is_none()
     {
         return Err(
-            "Webhook capability misconfigured: at least one auth mechanism must be configured"
+            "webhook has no secret/signature/hmac configured; refusing unauthenticated request"
                 .to_string(),
         );
     }
@@ -664,6 +666,108 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // --- Direct unit tests on `validate_webhook_auth` (fail-closed contract) ---
+    //
+    // These drive the auth helper directly (not just the HTTP handler) to lock
+    // in the invariant: a webhook whose capability declares NO verification
+    // mechanism must be denied, and a webhook with a correct secret must pass.
+
+    fn build_headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (k, v) in pairs {
+            let name = axum::http::HeaderName::from_bytes(k.as_bytes()).expect("header name");
+            let value = axum::http::HeaderValue::from_str(v).expect("header value");
+            headers.insert(name, value);
+        }
+        headers
+    }
+
+    fn test_secrets_store() -> Arc<InMemorySecretsStore> {
+        Arc::new(InMemorySecretsStore::new(Arc::new(
+            SecretsCrypto::new(secrecy::SecretString::from(
+                "test-key-at-least-32-chars-long!!".to_string(),
+            ))
+            .expect("crypto"),
+        )))
+    }
+
+    #[tokio::test]
+    async fn validate_auth_denies_when_no_mechanism_configured() {
+        // A webhook capability with all three secret fields None must NOT verify.
+        let tool = MisconfiguredWebhookTool;
+        let secrets = test_secrets_store();
+        let headers = build_headers(&[("content-type", "application/json")]);
+
+        let result =
+            validate_webhook_auth(&tool, Some(&*secrets), "test", &headers, br#"{"ok":true}"#)
+                .await;
+
+        assert!(
+            result.is_err(),
+            "unauthenticated webhook (no secret/signature/hmac) must be denied, got: {result:?}"
+        );
+        let msg = result.expect_err("expected deny");
+        assert!(
+            msg.contains("refusing unauthenticated request"),
+            "deny message should name the security refusal, got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn validate_auth_passes_with_correct_secret() {
+        // A webhook WITH a configured + correct shared secret still verifies.
+        let tool = ProtectedWebhookTool;
+        let secrets = test_secrets_store();
+        secrets
+            .create(
+                "test",
+                CreateSecretParams::new("test_webhook_secret", "s3cret"),
+            )
+            .await
+            .expect("secret create");
+
+        let headers = build_headers(&[
+            ("content-type", "application/json"),
+            ("x-webhook-secret", "s3cret"),
+        ]);
+
+        let result =
+            validate_webhook_auth(&tool, Some(&*secrets), "test", &headers, br#"{"ok":true}"#)
+                .await;
+
+        assert!(
+            result.is_ok(),
+            "webhook with a correct configured secret must verify, got: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn validate_auth_denies_with_wrong_secret() {
+        // Sanity: a configured secret with the wrong provided value is denied,
+        // confirming the fail-closed no-mechanism deny is distinct from a
+        // normal wrong-secret deny.
+        let tool = ProtectedWebhookTool;
+        let secrets = test_secrets_store();
+        secrets
+            .create(
+                "test",
+                CreateSecretParams::new("test_webhook_secret", "s3cret"),
+            )
+            .await
+            .expect("secret create");
+
+        let headers = build_headers(&[
+            ("content-type", "application/json"),
+            ("x-webhook-secret", "wrong"),
+        ]);
+
+        let result =
+            validate_webhook_auth(&tool, Some(&*secrets), "test", &headers, br#"{"ok":true}"#)
+                .await;
+
+        assert!(result.is_err(), "wrong secret must be denied");
     }
 
     #[tokio::test]
