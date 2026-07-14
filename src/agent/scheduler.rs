@@ -15,13 +15,13 @@ use crate::context::{ContextManager, JobContext, JobState};
 use crate::error::{Error, JobError};
 use crate::extensions::ExtensionManager;
 use crate::hooks::HookRegistry;
+use crate::orchestrator::job_manager::{
+    ContainerJobManager, ContainerState, JobCreationParams, JobMode,
+};
 use crate::tenant::SystemScope;
 use crate::tools::{
     ApprovalContext, ToolRegistry, autonomous_allowed_tool_names, autonomous_unavailable_error,
     prepare_tool_params,
-};
-use crate::orchestrator::job_manager::{
-    ContainerJobManager, ContainerState, JobCreationParams, JobMode,
 };
 use crate::worker::job::{Worker, WorkerDeps};
 use crate::worker::mcp_job::{McpCaller, McpJobDeps, McpJobSpec, run_mcp_job};
@@ -85,6 +85,55 @@ pub(crate) fn should_containerize_autonomous(
         ContainerDecision::Containerize
     } else {
         ContainerDecision::MustParkFailClosed
+    }
+}
+
+/// One poll cycle's decision for the container-job supervisor.
+#[derive(Debug)]
+pub(crate) enum SupervisorOutcome {
+    /// Terminal: transition the job to this state (with a reason), tear the
+    /// container down, and stop supervising.
+    Finish(JobState, String),
+    /// The container handle is gone — stop supervising; nothing to reap.
+    Stop,
+    /// Not terminal and not timed out — keep polling.
+    KeepPolling,
+}
+
+/// Decide what the supervisor should do given the container's last observed
+/// state and how long the job has been running.
+///
+/// The elapsed-vs-timeout check is a hard safety net (H9): `ContainerState` only
+/// ever advances Creating → Running → Stopped, so a worker that crashes, OOMs,
+/// or hangs without reporting completion would otherwise leave the supervisor
+/// polling forever and permanently hold a scheduler concurrency slot. Once the
+/// job exceeds `timeout` it is reaped as `Failed` regardless of reported state.
+pub(crate) fn supervisor_poll_outcome(
+    state: Option<ContainerState>,
+    elapsed: Duration,
+    timeout: Duration,
+) -> SupervisorOutcome {
+    // Hard safety net first: reap regardless of reported state once past timeout.
+    if elapsed >= timeout {
+        return SupervisorOutcome::Finish(
+            JobState::Failed,
+            format!(
+                "container job exceeded {}s timeout without completing — reaped",
+                timeout.as_secs()
+            ),
+        );
+    }
+    match state {
+        Some(ContainerState::Stopped) => {
+            SupervisorOutcome::Finish(JobState::Completed, "container job finished".to_string())
+        }
+        Some(ContainerState::Failed) => {
+            SupervisorOutcome::Finish(JobState::Failed, "container job failed".to_string())
+        }
+        // Creating / Running before the deadline → keep supervising.
+        Some(ContainerState::Creating | ContainerState::Running) => SupervisorOutcome::KeepPolling,
+        // Handle gone → nothing left to supervise.
+        None => SupervisorOutcome::Stop,
     }
 }
 
@@ -563,6 +612,9 @@ impl Scheduler {
                 .ok_or(JobError::NotFound { id: job_id })?,
         );
         let context_manager = self.context_manager.clone();
+        // Wall-clock deadline mirrors the host worker's `timeout` (WorkerDeps),
+        // which the container path can't pass into the worker directly. (H9)
+        let job_timeout = self.config.job_timeout;
         let (tx, mut rx) = mpsc::channel::<WorkerMessage>(16);
 
         let handle = tokio::spawn(async move {
@@ -595,7 +647,9 @@ impl Scheduler {
                 return;
             }
 
-            // Supervise: poll for a terminal container state, or handle Stop.
+            // Supervise: poll for a terminal container state or the deadline, or
+            // handle Stop. `started` anchors the wall-clock timeout (H9).
+            let started = tokio::time::Instant::now();
             let mut ticker = tokio::time::interval(Duration::from_secs(2));
             loop {
                 tokio::select! {
@@ -608,33 +662,25 @@ impl Scheduler {
                         // Ping/Start/UserMessage are no-ops for container jobs.
                         _ => {}
                     },
-                    _ = ticker.tick() => match manager.get_handle(job_id).await {
-                        Some(h)
-                            if matches!(
-                                h.state,
-                                ContainerState::Stopped | ContainerState::Failed
-                            ) =>
-                        {
-                            let final_state = if matches!(h.state, ContainerState::Failed) {
-                                JobState::Failed
-                            } else {
-                                JobState::Completed
-                            };
-                            let _ = context_manager
-                                .update_context(job_id, |c| {
-                                    c.transition_to(
-                                        final_state,
-                                        Some("container job finished".to_string()),
-                                    )
-                                })
-                                .await;
-                            manager.cleanup_job(job_id).await;
-                            break;
+                    _ = ticker.tick() => {
+                        let state = manager.get_handle(job_id).await.map(|h| h.state);
+                        match supervisor_poll_outcome(state, started.elapsed(), job_timeout) {
+                            SupervisorOutcome::Finish(final_state, reason) => {
+                                let _ = context_manager
+                                    .update_context(job_id, |c| {
+                                        c.transition_to(final_state, Some(reason.clone()))
+                                    })
+                                    .await;
+                                // Always tear the container down — on a timeout the
+                                // worker is still running and MUST be killed, not
+                                // just detached, or it keeps consuming the host.
+                                let _ = manager.stop_job(job_id).await;
+                                manager.cleanup_job(job_id).await;
+                                break;
+                            }
+                            SupervisorOutcome::Stop => break,
+                            SupervisorOutcome::KeepPolling => {}
                         }
-                        // Handle gone → nothing to supervise.
-                        None => break,
-                        // Creating/Running → keep polling.
-                        _ => {}
                     },
                 }
             }
@@ -1050,6 +1096,58 @@ mod tests {
             should_containerize_autonomous(true, false),
             ContainerDecision::MustParkFailClosed
         );
+    }
+
+    #[test]
+    fn supervisor_reaps_hung_container_on_timeout() {
+        // H9: a container still "Running" (or whose handle has vanished) past the
+        // job timeout must be reaped as Failed so its scheduler slot is freed —
+        // otherwise a crashed/hung worker leaks the slot forever.
+        let timeout = Duration::from_secs(30);
+        let at_deadline = supervisor_poll_outcome(
+            Some(ContainerState::Running),
+            Duration::from_secs(30),
+            timeout,
+        );
+        assert!(
+            matches!(at_deadline, SupervisorOutcome::Finish(JobState::Failed, _)),
+            "expected Failed reap at the deadline, got {at_deadline:?}"
+        );
+        let past_deadline = supervisor_poll_outcome(None, Duration::from_secs(120), timeout);
+        assert!(
+            matches!(
+                past_deadline,
+                SupervisorOutcome::Finish(JobState::Failed, _)
+            ),
+            "timeout must win even when the handle is already gone, got {past_deadline:?}"
+        );
+    }
+
+    #[test]
+    fn supervisor_maps_container_states_before_timeout() {
+        let timeout = Duration::from_secs(300);
+        let short = Duration::from_secs(5);
+        assert!(matches!(
+            supervisor_poll_outcome(Some(ContainerState::Stopped), short, timeout),
+            SupervisorOutcome::Finish(JobState::Completed, _)
+        ));
+        assert!(matches!(
+            supervisor_poll_outcome(Some(ContainerState::Failed), short, timeout),
+            SupervisorOutcome::Finish(JobState::Failed, _)
+        ));
+        assert!(matches!(
+            supervisor_poll_outcome(Some(ContainerState::Running), short, timeout),
+            SupervisorOutcome::KeepPolling
+        ));
+        assert!(matches!(
+            supervisor_poll_outcome(Some(ContainerState::Creating), short, timeout),
+            SupervisorOutcome::KeepPolling
+        ));
+        // Handle vanished before the deadline → stop supervising, nothing to reap.
+        assert!(matches!(
+            supervisor_poll_outcome(None, short, timeout),
+            SupervisorOutcome::Stop
+        ));
     }
     use crate::config::SafetyConfig;
     use crate::tools::{ApprovalRequirement, Tool, ToolError, ToolOutput};
