@@ -610,7 +610,7 @@ async fn async_main() -> anyhow::Result<()> {
 
         let tui_channel = ironclaw::channels::TuiChannel::new(
             config.owner_id.clone(),
-            env!("CARGO_PKG_VERSION"),
+            ironclaw::cli::full_version(),
             current_model,
         )
         .with_context_window(context_window.unwrap_or(128_000))
