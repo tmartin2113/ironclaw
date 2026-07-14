@@ -30,7 +30,7 @@ use ironclaw_gateway::{
 use crate::bootstrap::ironclaw_base_dir;
 use crate::channels::web::auth::AuthenticatedUser;
 use crate::channels::web::platform::state::{FrontendCacheKey, FrontendHtmlCache, GatewayState};
-use crate::channels::web::types::HealthResponse;
+use crate::channels::web::types::{ComponentHealth, DeepHealthResponse, HealthResponse};
 use crate::workspace::Workspace;
 
 // --- Content Security Policy ---
@@ -857,6 +857,134 @@ pub(crate) async fn health_handler() -> Json<HealthResponse> {
         status: "healthy",
         channel: "gateway",
     })
+}
+
+/// Overall status + HTTP code from the deep-health component checks: `degraded`
+/// / 503 if any checked component is `"down"`, otherwise `healthy` / 200.
+/// `"unknown"` (a subsystem that isn't configured) does not fail readiness.
+pub(crate) fn deep_health_overall(components: &[ComponentHealth]) -> (&'static str, StatusCode) {
+    if components.iter().any(|c| c.status == "down") {
+        ("degraded", StatusCode::SERVICE_UNAVAILABLE)
+    } else {
+        ("healthy", StatusCode::OK)
+    }
+}
+
+/// `GET /api/health/deep` — actually probes the DB and the model backend so a
+/// prober can tell a wedged process (still serving the constant `/api/health`)
+/// from a healthy one. Unauthenticated like `/api/health`; reveals only per-
+/// subsystem up/down, never values. Returns 503 when a configured subsystem is
+/// unreachable.
+pub(crate) async fn deep_health_handler(State(state): State<Arc<GatewayState>>) -> Response {
+    let mut components = Vec::new();
+
+    // Database: a nil-UUID metadata read is a cheap total query — Ok on a
+    // healthy DB (returns None), Err only when the backend is unreachable.
+    components.push(match &state.store {
+        None => ComponentHealth {
+            name: "database",
+            status: "unknown",
+            detail: Some("not configured".to_string()),
+        },
+        Some(db) => match db.get_conversation_metadata(uuid::Uuid::nil()).await {
+            Ok(_) => ComponentHealth {
+                name: "database",
+                status: "ok",
+                detail: None,
+            },
+            Err(e) => {
+                // This endpoint is unauthenticated — never leak the raw DB error
+                // (may carry host/DSN/paths). Log server-side, expose a fixed reason.
+                tracing::warn!("deep health: database probe failed: {e}");
+                ComponentHealth {
+                    name: "database",
+                    status: "down",
+                    detail: Some("unreachable".to_string()),
+                }
+            }
+        },
+    });
+
+    // Model backend: `list_models` is a lightweight reachability probe (e.g.
+    // Ollama `/api/tags`); bound it so a hung backend can't hang the probe.
+    components.push(match &state.llm_provider {
+        None => ComponentHealth {
+            name: "llm",
+            status: "unknown",
+            detail: Some("not configured".to_string()),
+        },
+        Some(llm) => {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), llm.list_models()).await {
+                Ok(Ok(_)) => ComponentHealth {
+                    name: "llm",
+                    status: "ok",
+                    detail: None,
+                },
+                Ok(Err(e)) => {
+                    // Unauthenticated endpoint — log the raw provider error, expose
+                    // only a fixed reason (no URLs/model names/keys in the body).
+                    tracing::warn!("deep health: llm probe failed: {e}");
+                    ComponentHealth {
+                        name: "llm",
+                        status: "down",
+                        detail: Some("unreachable".to_string()),
+                    }
+                }
+                Err(_) => ComponentHealth {
+                    name: "llm",
+                    status: "down",
+                    detail: Some("timeout".to_string()),
+                },
+            }
+        }
+    });
+
+    let (status, code) = deep_health_overall(&components);
+    (
+        code,
+        Json(DeepHealthResponse {
+            status,
+            channel: "gateway",
+            components,
+        }),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod deep_health_tests {
+    use super::*;
+
+    fn comp(name: &'static str, status: &'static str) -> ComponentHealth {
+        ComponentHealth {
+            name,
+            status,
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn degraded_503_when_any_component_down() {
+        let comps = vec![comp("database", "ok"), comp("llm", "down")];
+        let (status, code) = deep_health_overall(&comps);
+        assert_eq!(status, "degraded");
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn healthy_200_when_all_ok_or_unknown() {
+        let comps = vec![comp("database", "ok"), comp("llm", "unknown")];
+        let (status, code) = deep_health_overall(&comps);
+        assert_eq!(status, "healthy");
+        assert_eq!(code, StatusCode::OK);
+    }
+
+    #[test]
+    fn healthy_200_when_empty() {
+        let (status, code) = deep_health_overall(&[]);
+        assert_eq!(status, "healthy");
+        assert_eq!(code, StatusCode::OK);
+    }
 }
 
 // --- Project files (authenticated) ---

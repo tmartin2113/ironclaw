@@ -1185,6 +1185,27 @@ pub struct HealthResponse {
     pub channel: &'static str,
 }
 
+/// Health of a single subsystem the deep health probe checked.
+#[derive(Debug, Serialize)]
+pub struct ComponentHealth {
+    pub name: &'static str,
+    /// `"ok"` (reachable), `"down"` (configured but failing), or `"unknown"`
+    /// (not configured — does not fail overall readiness).
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Response for `GET /api/health/deep` — unlike the constant `/api/health`, this
+/// actually probes the subsystems the gateway depends on so a systemd/ntfy
+/// prober can detect a wedged DB or an unreachable model server.
+#[derive(Debug, Serialize)]
+pub struct DeepHealthResponse {
+    pub status: &'static str,
+    pub channel: &'static str,
+    pub components: Vec<ComponentHealth>,
+}
+
 // ── Engine v2 response types ────────────────────────────────
 
 #[derive(Debug, Serialize)]
