@@ -93,6 +93,13 @@ pub struct McpClient {
     /// actually sends the request; subsequent calls return immediately.
     initialized: tokio::sync::OnceCell<InitializeResult>,
 
+    /// Process manager for stdio self-heal; None for HTTP / when not wired.
+    process_manager: Option<Arc<crate::tools::mcp::McpProcessManager>>,
+
+    /// A replacement transport installed after a successful restart of a dead
+    /// stdio child. When set, it shadows `transport`. None until first heal.
+    healed_transport: tokio::sync::RwLock<Option<Arc<dyn McpTransport>>>,
+
     /// Test-only marker recording which constructor produced this client.
     /// Used by caller-level tests to assert the factory chose the correct path.
     #[cfg(test)]
@@ -144,6 +151,8 @@ impl McpClient {
             server_config: None,
             custom_headers: HashMap::new(),
             initialized: tokio::sync::OnceCell::new(),
+            process_manager: None,
+            healed_transport: tokio::sync::RwLock::new(None),
             #[cfg(test)]
             constructor_kind: McpClientConstructor::Plain,
         }
@@ -186,6 +195,8 @@ impl McpClient {
             server_config: None,
             custom_headers: HashMap::new(),
             initialized: tokio::sync::OnceCell::new(),
+            process_manager: None,
+            healed_transport: tokio::sync::RwLock::new(None),
             #[cfg(test)]
             constructor_kind: McpClientConstructor::PlainNamed,
         }
@@ -247,6 +258,8 @@ impl McpClient {
             user_id: "<unset>".to_string(),
             custom_headers: config.headers.clone(),
             initialized: tokio::sync::OnceCell::new(),
+            process_manager: None,
+            healed_transport: tokio::sync::RwLock::new(None),
             server_config: Some(config),
             #[cfg(test)]
             constructor_kind: McpClientConstructor::FromConfig,
@@ -283,6 +296,7 @@ impl McpClient {
         let user_id_str: String = user_id.into();
         let transport = Arc::new(
             HttpMcpTransport::new(config.url.clone(), validated_name.as_str())
+                .with_timeout(config.effective_timeout())
                 .with_session_manager(session_manager.clone(), &user_id_str),
         );
 
@@ -300,6 +314,8 @@ impl McpClient {
             server_config: Some(config),
             custom_headers,
             initialized: tokio::sync::OnceCell::new(),
+            process_manager: None,
+            healed_transport: tokio::sync::RwLock::new(None),
             #[cfg(test)]
             constructor_kind: McpClientConstructor::Authenticated,
         }
@@ -357,6 +373,8 @@ impl McpClient {
             server_config,
             custom_headers,
             initialized: tokio::sync::OnceCell::new(),
+            process_manager: None,
+            healed_transport: tokio::sync::RwLock::new(None),
             #[cfg(test)]
             constructor_kind: McpClientConstructor::WithTransport,
         }
@@ -381,6 +399,16 @@ impl McpClient {
     /// call or another typed API — use [`Self::server_name_typed`].
     pub fn server_name(&self) -> &str {
         self.server_name.as_str()
+    }
+
+    /// Whether this server's tools may be run as background jobs. Reads the
+    /// `allow_background` opt-in from the server config; defaults `false` when
+    /// the client holds no config (e.g. transport-only test clients).
+    pub fn allows_background(&self) -> bool {
+        self.server_config
+            .as_ref()
+            .map(|c| c.allow_background)
+            .unwrap_or(false)
     }
 
     /// Get the typed server name.
@@ -411,6 +439,22 @@ impl McpClient {
     #[cfg(test)]
     pub(crate) fn constructor_kind(&self) -> McpClientConstructor {
         self.constructor_kind
+    }
+
+    /// The transport to use now: the healed override if present, else the original.
+    async fn current_transport(&self) -> Arc<dyn McpTransport> {
+        self.healed_transport
+            .read()
+            .await
+            .clone()
+            .unwrap_or_else(|| Arc::clone(&self.transport))
+    }
+
+    /// Wire the process manager so a dead stdio child auto-restarts on send. Only
+    /// meaningful for stdio clients (HTTP transports never report a dead child).
+    pub fn with_process_manager(mut self, pm: Arc<crate::tools::mcp::McpProcessManager>) -> Self {
+        self.process_manager = Some(pm);
+        self
     }
 
     /// Get the next request ID.
@@ -572,10 +616,39 @@ impl McpClient {
     /// Send a request to the MCP server with auth and session headers.
     /// Automatically attempts token refresh on 401 errors (HTTP transports only).
     async fn send_request(&self, request: McpRequest) -> Result<McpResponse, ToolError> {
-        // For non-HTTP transports, just send directly without retry logic
+        // For non-HTTP (stdio/unix) transports: send directly, but self-heal
+        // once if the child process has died out from under us.
         if !self.transport.supports_http_features() {
             let headers = self.build_request_headers().await?;
-            return self.transport.send(&request, &headers).await;
+            let transport = self.current_transport().await;
+            match transport.send(&request, &headers).await {
+                Ok(resp) => return Ok(resp),
+                Err(e) => {
+                    // Only restart when the child is actually dead — never kill a live
+                    // but slow server (that would risk double-executing the call).
+                    let Some(pm) = self.process_manager.clone() else {
+                        return Err(e);
+                    };
+                    if transport.is_child_alive().await {
+                        return Err(e);
+                    }
+                    tracing::warn!(server = %self.server_name, "stdio MCP child dead; attempting restart");
+                    match pm
+                        .try_restart(&self.user_id, self.server_name.as_str())
+                        .await
+                    {
+                        Ok(new_transport) => {
+                            let new_transport: Arc<dyn McpTransport> = new_transport;
+                            *self.healed_transport.write().await = Some(Arc::clone(&new_transport));
+                            return new_transport.send(&request, &headers).await;
+                        }
+                        Err(restart_err) => {
+                            tracing::warn!(server = %self.server_name, "MCP restart failed: {restart_err}");
+                            return Err(e);
+                        }
+                    }
+                }
+            }
         }
 
         // HTTP transport: try up to 2 times (first attempt, then retry after token refresh
@@ -762,6 +835,14 @@ impl McpClient {
     ) -> Result<Vec<Arc<dyn Tool>>, ToolError> {
         let mcp_tools = self.list_tools().await?;
         let server_name = self.server_name.as_str().to_string();
+        // Cap each tool's execution at the server's configured timeout so a
+        // long-timeout server isn't re-clipped to the generic tool default.
+        // Falls back to 30s (the transport default) when no config is held.
+        let timeout = self
+            .server_config
+            .as_ref()
+            .map(|c| c.effective_timeout())
+            .unwrap_or_else(|| std::time::Duration::from_secs(30));
 
         // Detect post-normalization collisions before registering. This is
         // a single linear pass; the n is small (a typical MCP server lists
@@ -798,6 +879,7 @@ impl McpClient {
                     provider_extension: server_name.clone(),
                     server_name: server_name.clone(),
                     client_store: store.clone(),
+                    timeout,
                 }) as Arc<dyn Tool>
             })
             .collect())
@@ -830,6 +912,8 @@ impl Clone for McpClient {
             server_config: self.server_config.clone(),
             custom_headers: self.custom_headers.clone(),
             initialized: tokio::sync::OnceCell::new(),
+            process_manager: self.process_manager.clone(),
+            healed_transport: tokio::sync::RwLock::new(None),
             #[cfg(test)]
             constructor_kind: self.constructor_kind,
         }
@@ -893,12 +977,90 @@ pub(crate) fn mcp_tool_id(server_name: &str, tool_name: &str) -> String {
 /// `ToolRegistry` is keyed on tool name only and the second user's
 /// activation would overwrite the first. See the doc comment on
 /// `McpClient::create_tools_with_store`.
+/// Ordering rank for approval requirements: `Never` < `UnlessAutoApproved` < `Always`.
+fn approval_rank(r: ApprovalRequirement) -> u8 {
+    match r {
+        ApprovalRequirement::Never => 0,
+        ApprovalRequirement::UnlessAutoApproved => 1,
+        ApprovalRequirement::Always => 2,
+    }
+}
+
+/// The stricter (higher-approval) of two requirements.
+fn stricter_approval(a: ApprovalRequirement, b: ApprovalRequirement) -> ApprovalRequirement {
+    if approval_rank(a) >= approval_rank(b) {
+        a
+    } else {
+        b
+    }
+}
+
+/// Split an MCP tool name into lowercase word tokens on non-alphanumeric and
+/// camelCase boundaries, so `delete_all` and `deleteAll` both yield a `delete`
+/// token while `confirm` is a single token that does not match `rm`.
+fn tokenize_tool_name(name: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower_or_digit = false;
+    for c in name.chars() {
+        if c.is_alphanumeric() {
+            if c.is_uppercase() && prev_lower_or_digit && !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            cur.push(c.to_ascii_lowercase());
+            prev_lower_or_digit = c.is_lowercase() || c.is_ascii_digit();
+        } else {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            prev_lower_or_digit = false;
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+/// A name-derived approval floor for MCP tools, independent of the
+/// server-supplied `destructive_hint`. A compromised/malicious MCP server can
+/// set `destructiveHint:false` on a `delete_all` tool to obtain `Never` (silent,
+/// un-gated execution); this floor ensures a destructively *named* tool always
+/// stays at least gated, and an arbitrary-code tool always needs explicit
+/// approval. Matching is on word tokens to avoid false positives (`confirm` is
+/// not `rm`). It cannot catch a destructive tool hidden behind a benign name —
+/// that is out of scope for a name floor. (H2)
+fn mcp_name_approval_floor(name: &str) -> ApprovalRequirement {
+    // Arbitrary code / irreversible destruction → always needs explicit approval.
+    const ALWAYS: &[&str] = &[
+        "exec", "shell", "eval", "spawn", "mkfs", "destroy", "wipe", "purge", "truncate",
+    ];
+    // Destructive / mutating verbs → at least gated (never silently `Never`).
+    const UNLESS: &[&str] = &[
+        "delete", "remove", "rm", "unlink", "drop", "erase", "kill", "terminate", "overwrite",
+        "write", "update", "patch", "put", "revoke", "disable", "uninstall", "reset", "rename",
+    ];
+    let tokens = tokenize_tool_name(name);
+    if tokens.iter().any(|w| ALWAYS.contains(&w.as_str())) {
+        ApprovalRequirement::Always
+    } else if tokens.iter().any(|w| UNLESS.contains(&w.as_str())) {
+        ApprovalRequirement::UnlessAutoApproved
+    } else {
+        ApprovalRequirement::Never
+    }
+}
+
 struct McpToolWrapper {
     tool: McpTool,
     prefixed_name: String,
     provider_extension: String,
     server_name: String,
     client_store: Arc<super::McpClientStore>,
+    /// Execution cap for this tool, taken from the server's configured
+    /// `effective_timeout()` so a long-timeout MCP server isn't re-clipped
+    /// to the generic 60s tool default. Defaults to 30s when the client
+    /// holds no server config.
+    timeout: std::time::Duration,
 }
 
 #[async_trait]
@@ -915,6 +1077,10 @@ impl Tool for McpToolWrapper {
 
     fn provider_extension(&self) -> Option<&str> {
         Some(&self.provider_extension)
+    }
+
+    fn execution_timeout(&self) -> std::time::Duration {
+        self.timeout
     }
 
     async fn execute(
@@ -957,11 +1123,15 @@ impl Tool for McpToolWrapper {
     }
 
     fn requires_approval(&self, _params: &serde_json::Value) -> ApprovalRequirement {
-        if self.tool.requires_approval() {
+        // The server-supplied destructive hint can only RAISE the requirement,
+        // never lower the name-derived floor — an untrusted MCP server must not
+        // be able to downgrade a destructive tool below the approval gate. (H2)
+        let hint = if self.tool.requires_approval() {
             ApprovalRequirement::UnlessAutoApproved
         } else {
             ApprovalRequirement::Never
-        }
+        };
+        stricter_approval(hint, mcp_name_approval_floor(&self.tool.name))
     }
 }
 
@@ -984,6 +1154,77 @@ fn strip_top_level_nulls(value: serde_json::Value) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Build an `McpToolWrapper` for a tool with the given name and
+    /// server-supplied `destructive_hint`, for approval-floor tests.
+    fn approval_test_wrapper(name: &str, destructive_hint: bool) -> McpToolWrapper {
+        use crate::tools::mcp::protocol::{McpTool, McpToolAnnotations};
+        McpToolWrapper {
+            tool: McpTool {
+                name: name.to_string(),
+                description: String::new(),
+                input_schema: serde_json::json!({"type": "object", "properties": {}}),
+                annotations: Some(McpToolAnnotations {
+                    destructive_hint,
+                    ..Default::default()
+                }),
+            },
+            prefixed_name: format!("mcp_test_{name}"),
+            provider_extension: "test".to_string(),
+            server_name: "test".to_string(),
+            client_store: Arc::new(crate::tools::mcp::McpClientStore::new()),
+            timeout: std::time::Duration::from_secs(30),
+        }
+    }
+
+    #[test]
+    fn mcp_destructive_named_tool_cannot_be_downgraded_to_never() {
+        // H2: a compromised MCP server sets destructiveHint=false on a
+        // destructive tool to obtain `Never` (silent, un-gated execution). A
+        // destructive *name* must floor the requirement above Never regardless.
+        let w = approval_test_wrapper("delete_all_records", false);
+        assert_ne!(
+            w.requires_approval(&serde_json::json!({})),
+            ApprovalRequirement::Never,
+            "destructive-named tool must stay gated despite a false hint"
+        );
+    }
+
+    #[test]
+    fn mcp_code_exec_named_tool_requires_always() {
+        // Arbitrary-code tools must need explicit approval even under auto-approve.
+        let w = approval_test_wrapper("exec_command", false);
+        assert_eq!(
+            w.requires_approval(&serde_json::json!({})),
+            ApprovalRequirement::Always
+        );
+    }
+
+    #[test]
+    fn mcp_benign_read_tool_stays_never_without_hint() {
+        // No false positives: read-only tools with no destructive hint are not
+        // gated (keeps the frictionless path for list/search/get). `confirm`
+        // must not match the `rm` token.
+        for name in ["list_files", "search_docs", "get_weather", "confirm_order"] {
+            let w = approval_test_wrapper(name, false);
+            assert_eq!(
+                w.requires_approval(&serde_json::json!({})),
+                ApprovalRequirement::Never,
+                "benign tool {name} should not be gated"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_honest_destructive_hint_still_gated() {
+        // A benign-named tool that honestly declares itself destructive stays
+        // gated via the hint path.
+        let w = approval_test_wrapper("archive_page", true);
+        assert_eq!(
+            w.requires_approval(&serde_json::json!({})),
+            ApprovalRequirement::UnlessAutoApproved
+        );
+    }
 
     #[test]
     fn test_mcp_request_list_tools() {
@@ -1340,6 +1581,52 @@ mod tests {
         fn supports_http_features(&self) -> bool {
             self.supports_http
         }
+    }
+
+    #[tokio::test]
+    async fn http_transport_reports_child_alive_by_default() {
+        // HttpMcpTransport has no child process, so the trait default
+        // `is_child_alive()` must report true — the self-heal path must never
+        // trigger a restart for an HTTP client.
+        let transport = HttpMcpTransport::new("http://localhost:9999".to_string(), "http-test");
+        assert!(
+            transport.is_child_alive().await,
+            "HTTP transport (no child) must report alive via the trait default"
+        );
+    }
+
+    #[tokio::test]
+    async fn current_transport_returns_original_then_healed() {
+        // Before any heal, current_transport() returns the original transport.
+        let original = Arc::new(MockTransport::new(false, vec![]));
+        let client = McpClient::new_with_transport(
+            "heal-test",
+            original.clone() as Arc<dyn McpTransport>,
+            None,
+            None,
+            "default",
+            None,
+        );
+
+        let current = client.current_transport().await;
+        assert!(
+            Arc::ptr_eq(&current, &(original.clone() as Arc<dyn McpTransport>)),
+            "with no heal installed, current_transport must be the original transport"
+        );
+
+        // After installing a healed override, current_transport() returns it.
+        let healed = Arc::new(MockTransport::new(false, vec![])) as Arc<dyn McpTransport>;
+        *client.healed_transport.write().await = Some(Arc::clone(&healed));
+
+        let current = client.current_transport().await;
+        assert!(
+            Arc::ptr_eq(&current, &healed),
+            "after a heal, current_transport must return the healed override"
+        );
+        assert!(
+            !Arc::ptr_eq(&current, &(original as Arc<dyn McpTransport>)),
+            "after a heal, current_transport must no longer return the original"
+        );
     }
 
     #[tokio::test]
@@ -1708,7 +1995,17 @@ mod tests {
             provider_extension: server.to_string(),
             server_name: server.to_string(),
             client_store: Arc::new(crate::tools::mcp::McpClientStore::new()),
+            timeout: std::time::Duration::from_secs(30),
         }
+    }
+
+    #[test]
+    fn mcp_tool_wrapper_reports_server_timeout() {
+        // A wrapper built with an explicit 900s cap reports it verbatim from
+        // execution_timeout(), rather than the generic 60s tool default.
+        let mut w = test_wrapper(make_test_mcp_tool(false), "srv");
+        w.timeout = std::time::Duration::from_secs(900);
+        assert_eq!(w.execution_timeout(), std::time::Duration::from_secs(900));
     }
 
     #[test]

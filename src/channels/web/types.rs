@@ -322,6 +322,10 @@ pub struct JobInfo {
     pub user_id: String,
     pub created_at: String,
     pub started_at: Option<String>,
+    /// Job kind label. `Some("mcp_tool")` for background MCP-tool jobs; omitted
+    /// for ordinary agent/sandbox jobs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1179,6 +1183,27 @@ pub struct UpdateToolPermissionRequest {
 pub struct HealthResponse {
     pub status: &'static str,
     pub channel: &'static str,
+}
+
+/// Health of a single subsystem the deep health probe checked.
+#[derive(Debug, Serialize)]
+pub struct ComponentHealth {
+    pub name: &'static str,
+    /// `"ok"` (reachable), `"down"` (configured but failing), or `"unknown"`
+    /// (not configured — does not fail overall readiness).
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Response for `GET /api/health/deep` — unlike the constant `/api/health`, this
+/// actually probes the subsystems the gateway depends on so a systemd/ntfy
+/// prober can detect a wedged DB or an unreachable model server.
+#[derive(Debug, Serialize)]
+pub struct DeepHealthResponse {
+    pub status: &'static str,
+    pub channel: &'static str,
+    pub components: Vec<ComponentHealth>,
 }
 
 // ── Engine v2 response types ────────────────────────────────

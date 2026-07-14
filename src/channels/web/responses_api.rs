@@ -52,7 +52,10 @@ use std::time::Duration;
 use axum::{
     Json,
     extract::{Path, State},
-    http::StatusCode,
+    http::{
+        StatusCode,
+        header::{CONTENT_TYPE, HeaderValue},
+    },
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
@@ -72,8 +75,20 @@ use super::platform::state::GatewayState;
 // Constants
 // ---------------------------------------------------------------------------
 
-/// Maximum time to wait for the agent to finish a turn (non-streaming).
-const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Maximum time to wait for the agent to finish a turn (streaming and
+/// non-streaming). Configurable via `GATEWAY_RESPONSES_TIMEOUT_SECS` because
+/// local LLM backends (a cold 27B doing a multi-tool turn) routinely need far
+/// longer than a hosted API's few seconds. Default 600s; clamped to 30..=3600
+/// so a typo can't disable the timeout or make it uselessly short. Read once.
+static RESPONSE_TIMEOUT: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
+    const DEFAULT_SECS: u64 = 600;
+    let secs = std::env::var("GATEWAY_RESPONSES_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(30, 3600))
+        .unwrap_or(DEFAULT_SECS);
+    Duration::from_secs(secs)
+});
 
 /// Prefix for response IDs.
 const RESP_PREFIX: &str = "resp_";
@@ -1453,7 +1468,7 @@ async fn handle_non_streaming(
 
     let mut acc = ResponseAccumulator::new(resp_id, model);
 
-    let result = tokio::time::timeout(RESPONSE_TIMEOUT, async {
+    let result = tokio::time::timeout(*RESPONSE_TIMEOUT, async {
         while let Some(event) = event_stream.next().await {
             if !event_matches_thread(&event, &thread_id) {
                 continue;
@@ -1480,7 +1495,7 @@ async fn handle_streaming(
     model: String,
     thread_id: String,
     user_id: String,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>> + Send>, ApiError> {
+) -> Result<Response, ApiError> {
     let event_stream = state
         .sse
         .subscribe_raw(Some(user_id), false)
@@ -1507,7 +1522,18 @@ async fn handle_streaming(
 
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(Ok::<_, Infallible>);
 
-    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("")))
+    // axum's `Sse::into_response()` hardcodes `content-type: text/event-stream`
+    // with no charset. Overwrite it to declare UTF-8 so clients don't default to
+    // latin-1 and mojibake multi-byte content (defense-in-depth alongside the
+    // pipe-level fix).
+    let mut resp = Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text(""))
+        .into_response();
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    Ok(resp)
 }
 
 /// Background task that reads `AppEvent`s and sends SSE `Event`s to the client.
@@ -1549,7 +1575,7 @@ async fn streaming_worker(
     let mut acc = ResponseAccumulator::new(resp_id, model);
     let mut message_output_index: Option<usize> = None;
     let mut event_stream = pin!(event_stream);
-    let timeout = tokio::time::sleep(RESPONSE_TIMEOUT);
+    let timeout = tokio::time::sleep(*RESPONSE_TIMEOUT);
     tokio::pin!(timeout);
 
     loop {

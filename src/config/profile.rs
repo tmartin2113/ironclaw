@@ -231,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn local_profile_disables_gateway_and_sandbox() {
+    fn local_profile_disables_sandbox_and_leaves_gateway_overridable() {
         let _guard = lock_env();
         unsafe { std::env::set_var("IRONCLAW_PROFILE", "local") };
 
@@ -240,7 +240,11 @@ mod tests {
 
         unsafe { std::env::remove_var("IRONCLAW_PROFILE") };
 
-        assert!(!settings.channels.gateway_enabled);
+        // The local profile intentionally does NOT set gateway_enabled: forcing
+        // it here would make it un-overridable via DB/env (a non-default profile
+        // value beats later layers). Unset → stays at its default (true) and
+        // remains controllable through DB/env/config.toml.
+        assert!(settings.channels.gateway_enabled);
         assert!(!settings.sandbox.enabled);
         assert!(settings.heartbeat.enabled);
         assert!(settings.routines.enabled);
@@ -361,10 +365,12 @@ mod tests {
             "user profile should override built-in heartbeat.enabled"
         );
 
-        // Built-in values that the user didn't override are preserved.
+        // The local profile no longer sets gateway_enabled, and the user TOML
+        // doesn't either, so it stays at its default (true) — and remains
+        // controllable via DB/env rather than being forced by the profile.
         assert!(
-            !settings.channels.gateway_enabled,
-            "built-in gateway_enabled=false should survive user overlay"
+            settings.channels.gateway_enabled,
+            "gateway_enabled unset by both profiles → stays at default true"
         );
     }
 }

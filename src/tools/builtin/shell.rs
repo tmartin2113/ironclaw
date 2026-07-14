@@ -353,35 +353,336 @@ fn matches_command_pattern(segment: &str, pattern: &str) -> bool {
 /// prevent false positives like `"makeshutdownscript"` matching `"shutdown"` or
 /// `"lsblk"` matching `"ls"`.
 pub fn classify_command_risk(command: &str) -> RiskLevel {
-    // For pipelines/chains, take the maximum risk across all segments.
-    command
-        .split(['|', '&', ';'])
+    classify_command_risk_depth(command, 0)
+}
+
+/// Bound on recursion through wrapper payloads (`sh -c`, `eval`, `xargs`) and
+/// nested substitutions, so a maliciously nested command can't cause unbounded
+/// recursion. Six layers is far beyond anything a real command needs.
+const MAX_CLASSIFY_DEPTH: usize = 6;
+
+fn classify_command_risk_depth(command: &str, depth: usize) -> RiskLevel {
+    // For pipelines/chains, take the maximum risk across all segments. Split on
+    // shell separators INCLUDING newlines (`\n`/`\r`) so a destructive verb on a
+    // later line is never masked by a benign first line — e.g. `ls\nrm -rf ~`. (C2)
+    let base = command
+        .split(['|', '&', ';', '\n', '\r'])
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|segment| {
-            let seg_lower = segment.to_lowercase();
-            if NEVER_AUTO_APPROVE_PATTERNS
-                .iter()
-                .any(|p| matches_command_pattern(&seg_lower, &p.to_lowercase()))
-            {
-                RiskLevel::High
-            } else if LOW_RISK_PATTERNS
-                .iter()
-                .any(|p| matches_command_pattern(&seg_lower, p))
-            {
-                RiskLevel::Low
-            } else if MEDIUM_RISK_PATTERNS
-                .iter()
-                .any(|p| matches_command_pattern(&seg_lower, p))
-            {
-                RiskLevel::Medium
-            } else {
-                // Unknown commands default to Medium (safer than auto-approving).
-                RiskLevel::Medium
-            }
-        })
+        .map(|s| classify_segment_depth(s, depth))
         .max()
-        .unwrap_or(RiskLevel::Medium)
+        .unwrap_or(RiskLevel::Medium);
+
+    // Command-substitution (`$(...)`, backticks) and process substitution
+    // (`<(...)`, `>(...)`) can hide a destructive verb from the split above
+    // (e.g. `echo $(rm -rf ~)`, `cat <(rm -rf ~)`). Escalate to High if any
+    // substitution classifies High — but never LOWER the base risk, so a benign
+    // substitution isn't over-escalated. (C2)
+    if base != RiskLevel::High && substitution_contains_high_risk_depth(command, depth) {
+        return RiskLevel::High;
+    }
+    base
+}
+
+/// Classify a single already-split command segment. Beyond the direct
+/// pattern match, this peels obfuscation the raw matcher misses (C2 residual):
+/// altered whitespace / `${IFS}`, benign runner prefixes (`env`, `nice`,
+/// `timeout`, `nohup`, …), leading `VAR=VALUE` assignments, a quoted or
+/// absolute-path `argv0`, and `sh -c` / `eval` / `xargs` wrappers whose payload
+/// is a full command line. Highest-risk-wins.
+fn classify_segment_depth(segment: &str, depth: usize) -> RiskLevel {
+    let norm = normalize_ws(segment);
+    let direct = classify_effective(&norm);
+    if direct == RiskLevel::High || depth >= MAX_CLASSIFY_DEPTH {
+        return direct;
+    }
+    // Peel one wrapper/assignment layer. The exposed payload may itself be a
+    // full command line (with its own separators / substitutions), so re-run the
+    // whole classifier on it and take the max.
+    if let Some(inner) = peel_once(&norm) {
+        let inner = inner.trim();
+        if inner.is_empty() || inner == norm {
+            return direct;
+        }
+        return direct.max(classify_command_risk_depth(inner, depth + 1));
+    }
+    direct
+}
+
+/// Classify a single simple command by pattern, after normalizing `argv0`
+/// (unquote / unescape / basename) so `/usr/bin/rm`, `\rm`, and `"rm"` are all
+/// seen as `rm`. Also treats `rm` with any recursive + force flag combination
+/// (`-r -f`, `-rf`, `--recursive --force`) as High regardless of ordering.
+fn classify_effective(segment: &str) -> RiskLevel {
+    let mut toks = segment.split_whitespace();
+    let Some(first) = toks.next() else {
+        return RiskLevel::Medium;
+    };
+    let argv0 = normalize_argv0(first);
+    let rest: Vec<&str> = toks.collect();
+
+    if argv0 == "rm" && rm_flags_destructive(&rest) {
+        return RiskLevel::High;
+    }
+
+    // Rebuild `argv0 rest…` with the normalized argv0 and lowercase it so the
+    // patterns match case-insensitively (e.g. `RM -RF`, `Git Push --Force`).
+    let rebuilt = if rest.is_empty() {
+        argv0.clone()
+    } else {
+        format!("{} {}", argv0, rest.join(" "))
+    }
+    .to_lowercase();
+
+    if NEVER_AUTO_APPROVE_PATTERNS
+        .iter()
+        .any(|p| matches_command_pattern(&rebuilt, &p.to_lowercase()))
+    {
+        RiskLevel::High
+    } else if LOW_RISK_PATTERNS
+        .iter()
+        .any(|p| matches_command_pattern(&rebuilt, p))
+    {
+        RiskLevel::Low
+    } else if MEDIUM_RISK_PATTERNS
+        .iter()
+        .any(|p| matches_command_pattern(&rebuilt, p))
+    {
+        RiskLevel::Medium
+    } else {
+        // Unknown commands default to Medium (safer than auto-approving).
+        RiskLevel::Medium
+    }
+}
+
+/// Replace `${IFS}`/`$IFS` with spaces and collapse every ASCII whitespace run
+/// (spaces, tabs) to a single space, so whitespace tricks can't split a verb
+/// from its flags (`rm  -rf`, `rm\t-rf`, `rm${IFS}-rf`).
+fn normalize_ws(segment: &str) -> String {
+    let replaced = segment.replace("${IFS}", " ").replace("$IFS", " ");
+    replaced.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Strip one layer of surrounding quotes and a single leading backslash from a
+/// token, for `argv0` obfuscation like `"rm"` or `\rm`.
+fn unwrap_token(tok: &str) -> &str {
+    let t = tok.strip_prefix('\\').unwrap_or(tok);
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+/// Normalize `argv0`: unwrap quotes/backslash, take the basename (`/usr/bin/rm`
+/// → `rm`), and lowercase it.
+fn normalize_argv0(tok: &str) -> String {
+    let t = unwrap_token(tok);
+    t.rsplit(['/', '\\']).next().unwrap_or(t).to_lowercase()
+}
+
+/// Whether an `rm` argument list contains BOTH a recursive flag (`-r`, `-R`,
+/// `--recursive`, or combined `-rf`) and a force flag (`-f`, `--force`, or
+/// combined), in any order.
+fn rm_flags_destructive(args: &[&str]) -> bool {
+    let (mut recursive, mut force) = (false, false);
+    for a in args {
+        let a = unwrap_token(a);
+        if let Some(long) = a.strip_prefix("--") {
+            match long {
+                "recursive" => recursive = true,
+                "force" => force = true,
+                _ => {}
+            }
+        } else if let Some(flags) = a.strip_prefix('-') {
+            for c in flags.chars() {
+                match c {
+                    'r' | 'R' => recursive = true,
+                    'f' => force = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    recursive && force
+}
+
+/// Whether a token is a `NAME=VALUE` shell variable assignment.
+fn is_assignment(tok: &str) -> bool {
+    match tok.find('=') {
+        Some(0) | None => false,
+        Some(eq) => tok[..eq]
+            .chars()
+            .enumerate()
+            .all(|(k, c)| c == '_' || c.is_ascii_alphabetic() || (k > 0 && c.is_ascii_digit())),
+    }
+}
+
+/// Skip a run of `-flag` tokens starting at `j`, consuming the following value
+/// token for flags in `value_flags` (e.g. `nice -n 5`). Stops at `--`.
+fn skip_flags(toks: &[&str], mut j: usize, value_flags: &[&str]) -> usize {
+    while j < toks.len() && toks[j].starts_with('-') && toks[j] != "--" {
+        let takes_value = value_flags.contains(&toks[j]);
+        j += 1;
+        if takes_value && j < toks.len() {
+            j += 1;
+        }
+    }
+    j
+}
+
+fn join_from(toks: &[&str], start: usize) -> String {
+    if start >= toks.len() {
+        String::new()
+    } else {
+        toks[start..].join(" ")
+    }
+}
+
+/// Strip a single layer of surrounding quotes from a wrapper payload string.
+fn strip_outer_quotes(s: &str) -> &str {
+    let s = s.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+/// Remove one layer of leading `VAR=VALUE` assignments and/or a benign wrapper
+/// command, returning the inner command line to re-classify — or `None` when the
+/// segment is a plain command with nothing to peel. `segment` must be
+/// whitespace-normalized (see [`normalize_ws`]).
+fn peel_once(segment: &str) -> Option<String> {
+    let toks: Vec<&str> = segment.split_whitespace().collect();
+    let mut i = 0;
+    while i < toks.len() && is_assignment(toks[i]) {
+        i += 1;
+    }
+    let peeled_assignment = i > 0;
+    let Some(first) = toks.get(i) else {
+        // Only assignments (e.g. `FOO=bar`) — nothing left to run.
+        return peeled_assignment.then(String::new);
+    };
+
+    match normalize_argv0(first).as_str() {
+        // Payload-recursion wrappers: the real command is the (often quoted)
+        // payload string.
+        "eval" => Some(strip_outer_quotes(&join_from(&toks, i + 1)).to_string()),
+        "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash" => {
+            let after = &toks[i + 1..];
+            after
+                .iter()
+                .position(|t| *t == "-c")
+                .map(|cpos| strip_outer_quotes(&join_from(&toks, i + 1 + cpos + 1)).to_string())
+        }
+        "xargs" => {
+            let j = skip_flags(
+                &toks,
+                i + 1,
+                &["-I", "-i", "-n", "-P", "-d", "-E", "-s", "-a"],
+            );
+            Some(join_from(&toks, j))
+        }
+        // Self-dropping runner prefixes: drop the wrapper (and its option flags)
+        // and re-classify whatever command follows.
+        "env" => {
+            let mut j = i + 1;
+            while let Some(t) = toks.get(j) {
+                if *t == "-u" {
+                    j += 2;
+                } else if t.starts_with('-') || is_assignment(t) {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            Some(join_from(&toks, j))
+        }
+        "timeout" => {
+            // timeout [flags] DURATION CMD…
+            let mut j = skip_flags(&toks, i + 1, &["-s", "--signal", "-k", "--kill-after"]);
+            if j < toks.len() {
+                j += 1; // the duration argument
+            }
+            Some(join_from(&toks, j))
+        }
+        "nice" | "watch" => Some(join_from(&toks, skip_flags(&toks, i + 1, &["-n"]))),
+        "ionice" => Some(join_from(
+            &toks,
+            skip_flags(&toks, i + 1, &["-c", "-n", "-p"]),
+        )),
+        "stdbuf" => Some(join_from(
+            &toks,
+            skip_flags(&toks, i + 1, &["-i", "-o", "-e"]),
+        )),
+        "nohup" | "setsid" | "command" | "exec" | "time" | "builtin" => {
+            Some(join_from(&toks, skip_flags(&toks, i + 1, &[])))
+        }
+        // Not a wrapper: only worth re-classifying if we peeled assignments off.
+        _ => peeled_assignment.then(|| join_from(&toks, i)),
+    }
+}
+
+/// Whether any substitution in `command` — command substitution (`$(...)`,
+/// backticks) or process substitution (`<(...)`, `>(...)`) — classifies High. (C2)
+fn substitution_contains_high_risk_depth(command: &str, depth: usize) -> bool {
+    if depth >= MAX_CLASSIFY_DEPTH {
+        return false;
+    }
+    let mut inner: Vec<String> = Vec::new();
+    collect_substitutions(command, &mut inner);
+    inner
+        .iter()
+        .any(|s| classify_command_risk_depth(s, depth + 1) == RiskLevel::High)
+}
+
+/// Append the inner text of every command substitution (`$(...)`, backticks)
+/// and process substitution (`<(...)`, `>(...)`) in `command` to `out`,
+/// recursing into nested paren substitutions. Delimiters are ASCII, so the
+/// byte-index slices always land on char boundaries.
+fn collect_substitutions(command: &str, out: &mut Vec<String>) {
+    let bytes = command.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        // Command substitution `$(...)` and process substitution `<(...)`/`>(...)`
+        // all open a paren-balanced inner command line. (C2)
+        if (bytes[i] == b'$' || bytes[i] == b'<' || bytes[i] == b'>') && bytes[i + 1] == b'(' {
+            let start = i + 2;
+            let mut depth = 1usize;
+            let mut j = start;
+            while j < bytes.len() && depth > 0 {
+                match bytes[j] {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                let inner = &command[start..j - 1]; // between '(' and matching ')'
+                out.push(inner.to_string());
+                collect_substitutions(inner, out);
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    // Backticks: contents of each `...` pair (odd-indexed split parts).
+    let mut segments = command.split('`');
+    let _ = segments.next(); // text before the first backtick
+    let mut inside = true;
+    for seg in segments {
+        if inside {
+            out.push(seg.to_string());
+        }
+        inside = !inside;
+    }
 }
 
 /// Extract the `command` field from a tool-call parameter value.
@@ -482,6 +783,16 @@ pub fn detect_command_injection(cmd: &str) -> Option<&'static str> {
         return Some("string reversal piped to shell");
     }
 
+    // Cloud instance-metadata (IMDS) endpoints. The `http`/`skill_tools` tools
+    // already block these via `validate_url`; a shell command (curl/wget/nc/etc.)
+    // could otherwise reach the link-local metadata service to exfiltrate cloud
+    // credentials (169.254.169.254 for AWS/GCP/Azure IMDS, `[fd00:ec2::254]` for
+    // the IPv6 IMDS endpoint). A bare substring match is sufficient — these
+    // addresses have no legitimate use from an agent shell.
+    if lower.contains("169.254.169.254") || lower.contains("[fd00:ec2::254]") {
+        return Some("cloud metadata endpoint access");
+    }
+
     None
 }
 
@@ -542,6 +853,113 @@ fn has_command_token(lower: &str, token: &str) -> bool {
         }
     }
     false
+}
+
+/// Mask the VALUE of inline environment-assignment tokens (`NAME=VALUE`) that
+/// appear in command position — i.e. leading tokens of the whole command or of
+/// any segment following a `;`, `&&`, `||`, `|`, `&`, or newline separator,
+/// before the actual command word. `NAME=` is kept visible and the value is
+/// replaced with `[REDACTED]`, preserving audit value while masking secrets
+/// that would otherwise be broadcast verbatim to ActionRecord / SSE / the
+/// approval UI.
+///
+/// Only bare shell assignments where NAME is a valid shell identifier are
+/// masked. `--flag=value`, `-o=x`, and any `NAME=VALUE` occurring *after* the
+/// command word (an argument, not an env assignment) are left untouched.
+///
+/// This is a pure, side-effect-free string transform. It is UTF-8 safe: all
+/// scanning is done over `char_indices()` / char-aware token boundaries, never
+/// raw byte slicing of arbitrary user text (separators and `=` are ASCII, so
+/// the byte indices used land on char boundaries).
+pub(crate) fn scrub_inline_secrets(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    for (segment, separator) in split_preserving_separators(command) {
+        out.push_str(&scrub_segment_assignments(segment));
+        out.push_str(separator);
+    }
+    out
+}
+
+/// Split a command into `(segment, separator)` pairs, preserving the exact
+/// separator text (including any surrounding characters that make it up) so the
+/// original string can be reconstructed by concatenation. Separators recognized:
+/// `&&`, `||`, `|`, `;`, `&`, and `\n` / `\r`. The final pair has an empty
+/// separator.
+///
+/// All separator characters are ASCII, so byte indices land on char boundaries.
+fn split_preserving_separators(command: &str) -> Vec<(&str, &str)> {
+    let bytes = command.as_bytes();
+    let len = bytes.len();
+    let mut pairs = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < len {
+        let b = bytes[i];
+        let is_double = (b == b'&' || b == b'|') && i + 1 < len && bytes[i + 1] == b;
+        if is_double {
+            pairs.push((&command[start..i], &command[i..i + 2]));
+            i += 2;
+            start = i;
+        } else if b == b'|' || b == b';' || b == b'&' || b == b'\n' || b == b'\r' {
+            pairs.push((&command[start..i], &command[i..i + 1]));
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    pairs.push((&command[start..], ""));
+    pairs
+}
+
+/// Within a single command segment, mask the values of leading `NAME=VALUE`
+/// environment assignments, stopping at the first token that is not an
+/// assignment (the command word). Leading/inner whitespace is preserved exactly.
+fn scrub_segment_assignments(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    let mut rest = segment;
+
+    loop {
+        // Preserve leading whitespace before the next token.
+        let trimmed = rest.trim_start();
+        let ws_len = rest.len() - trimmed.len();
+        out.push_str(&rest[..ws_len]);
+
+        if trimmed.is_empty() {
+            break;
+        }
+
+        // Extract the next whitespace-delimited token.
+        let tok_end = trimmed
+            .char_indices()
+            .find(|(_, c)| c.is_whitespace())
+            .map(|(idx, _)| idx)
+            .unwrap_or(trimmed.len());
+        let token = &trimmed[..tok_end];
+
+        if is_assignment(token) {
+            // Mask the value, keep `NAME=` visible. `=` is ASCII so the byte
+            // index from `find` is a valid char boundary.
+            if let Some(eq) = token.find('=') {
+                out.push_str(&token[..=eq]);
+                out.push_str("[REDACTED]");
+            } else {
+                // Unreachable: is_assignment implies a `=` past index 0.
+                out.push_str(token);
+            }
+            rest = &trimmed[tok_end..];
+            // Continue: multiple leading assignments (`FOO=1 BAR=2 cmd`).
+            continue;
+        }
+
+        // First non-assignment token is the command word; emit the remainder
+        // verbatim and stop — anything after this is arguments, not env
+        // assignments.
+        out.push_str(trimmed);
+        break;
+    }
+
+    out
 }
 
 /// Shell command execution tool.
@@ -1173,6 +1591,26 @@ impl Tool for ShellTool {
 
     fn rate_limit_config(&self) -> Option<crate::tools::tool::ToolRateLimitConfig> {
         Some(crate::tools::tool::ToolRateLimitConfig::new(30, 300))
+    }
+
+    /// Beyond key-name redaction, mask the VALUES of inline `NAME=VALUE` env
+    /// assignments in the `command` string (e.g. `AWS_SECRET=xyz aws …`) before
+    /// it reaches ActionRecord / SSE / the approval UI, keeping the command
+    /// structure visible for audit. (MED)
+    fn redact_display_params(&self, params: &serde_json::Value) -> serde_json::Value {
+        let mut p = crate::tools::redact_params(params, self.sensitive_params());
+        // Compute the scrubbed value first so the immutable borrow of `p` ends
+        // before the mutable `as_object_mut`.
+        let scrubbed = p
+            .get("command")
+            .and_then(|c| c.as_str())
+            .map(scrub_inline_secrets);
+        if let Some(s) = scrubbed
+            && let Some(obj) = p.as_object_mut()
+        {
+            obj.insert("command".to_string(), serde_json::Value::String(s));
+        }
+        p
     }
 }
 
@@ -1927,6 +2365,129 @@ mod tests {
     }
 
     #[test]
+    fn test_injection_blocks_cloud_metadata_endpoint() {
+        // L1 residual: a shell command reaching the cloud instance-metadata
+        // (IMDS) endpoint must be blocked. `http`/`skill_tools` block these via
+        // validate_url; the shell guard is the parity fix.
+        assert!(
+            detect_command_injection(
+                "curl http://169.254.169.254/latest/meta-data/iam/security-credentials/"
+            )
+            .is_some()
+        );
+        assert!(
+            detect_command_injection("wget -qO- http://169.254.169.254/latest/api/token").is_some()
+        );
+        // IPv6 IMDS endpoint.
+        assert!(
+            detect_command_injection("curl -g 'http://[fd00:ec2::254]/latest/meta-data/'")
+                .is_some()
+        );
+        // A normal HTTPS fetch is unaffected.
+        assert!(detect_command_injection("curl https://example.com/api").is_none());
+        assert!(detect_command_injection("curl -sSL https://api.github.com").is_none());
+    }
+
+    #[test]
+    fn scrub_masks_leading_env_assignment_value() {
+        // AWS_SECRET=xyz aws s3 ls → AWS_SECRET=[REDACTED] aws s3 ls
+        assert_eq!(
+            scrub_inline_secrets("AWS_SECRET=xyz aws s3 ls"),
+            "AWS_SECRET=[REDACTED] aws s3 ls"
+        );
+        assert_eq!(
+            scrub_inline_secrets("AWS_SECRET_ACCESS_KEY=abc123 aws s3 ls"),
+            "AWS_SECRET_ACCESS_KEY=[REDACTED] aws s3 ls"
+        );
+    }
+
+    #[test]
+    fn scrub_masks_multiple_leading_assignments() {
+        // FOO=1 BAR=2 cmd → both masked, command word and args preserved.
+        assert_eq!(
+            scrub_inline_secrets("FOO=1 BAR=2 cmd"),
+            "FOO=[REDACTED] BAR=[REDACTED] cmd"
+        );
+        assert_eq!(
+            scrub_inline_secrets("TOKEN=abc DEBUG=1 deploy --env prod"),
+            "TOKEN=[REDACTED] DEBUG=[REDACTED] deploy --env prod"
+        );
+    }
+
+    #[test]
+    fn scrub_leaves_flag_values_untouched() {
+        // --data=secret and -o=x are option syntax, NOT env assignments.
+        assert_eq!(
+            scrub_inline_secrets("curl --data=secret url"),
+            "curl --data=secret url"
+        );
+        assert_eq!(scrub_inline_secrets("cmd -o=x"), "cmd -o=x");
+        assert_eq!(
+            scrub_inline_secrets("tar -cf=out.tar dir"),
+            "tar -cf=out.tar dir"
+        );
+    }
+
+    #[test]
+    fn scrub_leaves_non_assignment_commands_untouched() {
+        // rm -rf ~ has no NAME=VALUE in assignment position → unchanged.
+        assert_eq!(scrub_inline_secrets("rm -rf ~"), "rm -rf ~");
+        assert_eq!(
+            scrub_inline_secrets("git commit -m 'msg'"),
+            "git commit -m 'msg'"
+        );
+        assert_eq!(scrub_inline_secrets("ls -la /tmp"), "ls -la /tmp");
+    }
+
+    #[test]
+    fn scrub_masks_assignment_after_separator() {
+        // echo hi; TOKEN=abc deploy → the post-`;` assignment masked, echo untouched.
+        assert_eq!(
+            scrub_inline_secrets("echo hi; TOKEN=abc deploy"),
+            "echo hi; TOKEN=[REDACTED] deploy"
+        );
+        assert_eq!(
+            scrub_inline_secrets("ls && SECRET=zzz run"),
+            "ls && SECRET=[REDACTED] run"
+        );
+        assert_eq!(
+            scrub_inline_secrets("build || KEY=v fallback"),
+            "build || KEY=[REDACTED] fallback"
+        );
+        assert_eq!(
+            scrub_inline_secrets("gen | TOKEN=x consume"),
+            "gen | TOKEN=[REDACTED] consume"
+        );
+        assert_eq!(
+            scrub_inline_secrets("first\nAPI_KEY=secret second"),
+            "first\nAPI_KEY=[REDACTED] second"
+        );
+    }
+
+    #[test]
+    fn scrub_does_not_touch_assignment_in_argument_position() {
+        // A NAME=VALUE that is an ARGUMENT (after the command word) is not an env
+        // assignment and must be left intact for audit fidelity.
+        assert_eq!(scrub_inline_secrets("echo FOO=bar"), "echo FOO=bar");
+        assert_eq!(
+            scrub_inline_secrets("make CFLAGS=-O2 target"),
+            "make CFLAGS=-O2 target"
+        );
+    }
+
+    #[test]
+    fn scrub_preserves_whitespace_and_is_noop_when_no_assignments() {
+        // Exact whitespace preserved; commands with no leading assignment unchanged.
+        assert_eq!(scrub_inline_secrets("  ls   -la  "), "  ls   -la  ");
+        assert_eq!(scrub_inline_secrets(""), "");
+        // UTF-8 safety: multibyte content in args is preserved verbatim.
+        assert_eq!(
+            scrub_inline_secrets("PASSWORD=café echo naïve"),
+            "PASSWORD=[REDACTED] echo naïve"
+        );
+    }
+
+    #[test]
     fn test_approval_with_mixed_case_destructive() {
         // Case-insensitive destructive command detection → must be High risk
         let r1 = classify_command_risk("RM -RF /tmp");
@@ -1935,6 +2496,126 @@ mod tests {
         assert_eq!(r2, RiskLevel::High); // safety: test code
         let r3 = classify_command_risk("DROP table users;");
         assert_eq!(r3, RiskLevel::High); // safety: test code
+    }
+
+    #[test]
+    fn classify_splits_on_newlines() {
+        // C2: a destructive verb hidden after a newline must not be masked by a
+        // benign first line. The classifier previously split only on | & ; so
+        // `ls\nrm -rf …` classified Low → auto-approved.
+        assert_eq!(
+            classify_command_risk("ls\nrm -rf ~/Documents"),
+            RiskLevel::High // safety: test code
+        );
+        assert_eq!(
+            classify_command_risk("echo start\r\nshutdown -h now"),
+            RiskLevel::High // safety: test code
+        );
+    }
+
+    #[test]
+    fn classify_sees_into_command_substitution() {
+        // C2: destructive verbs inside $(...) or backticks must escalate to High.
+        assert_eq!(
+            classify_command_risk("echo \"done $(rm -rf ~/notes)\""),
+            RiskLevel::High // safety: test code
+        );
+        assert_eq!(
+            classify_command_risk("echo `rm -rf ~/x`"),
+            RiskLevel::High // safety: test code
+        );
+        // Nested substitution is still seen.
+        assert_eq!(
+            classify_command_risk("echo $(echo $(shutdown))"),
+            RiskLevel::High // safety: test code
+        );
+    }
+
+    #[test]
+    fn classify_does_not_over_escalate_benign_substitution() {
+        // A benign substitution must not be pushed to High (no false positive).
+        assert_ne!(
+            classify_command_risk("echo $(date)"),
+            RiskLevel::High // safety: test code
+        );
+    }
+
+    #[test]
+    fn classify_closes_prefix_and_whitespace_bypasses() {
+        // C2 residual: the token matcher only compared the FIRST whitespace token
+        // and required an exact single-space `rm -rf ` prefix, so a benign runner
+        // prefix, altered whitespace, flag reordering, a quoted/absolute argv0, or
+        // a shell/eval/xargs wrapper all downgraded a destructive command to
+        // Low/Medium → auto-approved under `auto_approve_tools`. Every vector below
+        // is a real `rm -rf` (or `shutdown`) and MUST classify High.
+        for cmd in [
+            "env rm -rf ~",             // benign LOW-risk runner prefix
+            "rm  -rf ~",                // collapsed double space
+            "rm\t-rf ~",                // tab between argv0 and flags
+            "rm${IFS}-rf${IFS}~",       // ${IFS} whitespace evasion
+            "rm -r -f ~",               // separated short flags
+            "rm --recursive --force ~", // long options
+            "rm -r --force ~",          // mixed short/long
+            "FOO=1 rm -rf ~",           // leading variable assignment
+            "/usr/bin/rm -rf ~",        // absolute-path argv0
+            "\\rm -rf ~",               // backslash-escaped argv0
+            "\"rm\" -rf ~",             // quoted argv0
+            "eval \"rm -rf ~\"",        // eval wrapper
+            "exec rm -rf ~",            // exec wrapper
+            "sh -c 'rm -rf ~'",         // sh -c single-quoted payload
+            "bash -c \"rm -rf ~\"",     // bash -c double-quoted payload
+            "timeout 5 rm -rf ~",       // timeout runner (consumes a duration)
+            "nohup rm -rf ~",           // nohup runner
+            "nice rm -rf ~",            // nice runner
+            "echo ~ | xargs rm -rf",    // xargs target command
+            "cat <(rm -rf ~)",          // process substitution
+            "env shutdown -h now",      // wrapped non-rm destructive verb
+        ] {
+            assert_eq!(
+                classify_command_risk(cmd),
+                RiskLevel::High, // safety: test code
+                "expected High for bypass vector: {cmd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_does_not_over_escalate_benign_after_hardening() {
+        // The wrapper-peeling / normalization must not turn safe commands High:
+        // a destructive verb appearing only as a quoted argument or a benign
+        // runner over a read-only command stays out of the High tier.
+        for cmd in [
+            "env",                           // read-only on its own
+            "ls -la",                        // read-only
+            "cat /etc/hostname",             // read-only
+            "echo rm is a shell command",    // 'rm' only as an echoed word
+            "timeout 5 ls",                  // benign runner over read-only cmd
+            "sh -c 'ls -la'",                // shell payload is read-only
+            "env NODE_ENV=prod node app.js", // env + assignment over non-destructive
+        ] {
+            assert_ne!(
+                classify_command_risk(cmd),
+                RiskLevel::High, // safety: test code
+                "over-escalated benign command: {cmd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn requires_approval_gates_wrapped_destructive_command() {
+        // Test through the caller: the classifier gates `requires_approval`, so a
+        // wrapped/obfuscated destructive command must reach the Always tier (which
+        // the dispatcher gates even when `auto_approve_tools` is on).
+        use crate::tools::tool::ApprovalRequirement;
+        let tool = ShellTool::new();
+        for cmd in ["env rm -rf ~", "sh -c 'rm -rf ~'", "rm -r -f ~"] {
+            let args = serde_json::json!({ "command": cmd });
+            assert_eq!(
+                tool.requires_approval(&args),
+                ApprovalRequirement::Always, // safety: test code
+                "expected Always for: {cmd:?}"
+            );
+        }
     }
 
     // ── Sensitive file access tests ──────────────────────────────────

@@ -1286,7 +1286,7 @@ async fn execute_pending_gate_action(
                 .tools()
                 .get(&action_name)
                 .await
-                .map(|tool| crate::tools::redact_params(&parameters, tool.sensitive_params()));
+                .map(|tool| tool.redact_display_params(&parameters));
             let pending_gate = PendingGate {
                 request_id: uuid::Uuid::new_v4(),
                 gate_name,
@@ -5071,7 +5071,7 @@ fn spawn_post_park_continuation(
                 // response text to deliver yet.
                 let redacted_params =
                     if let Some(tool) = effect_adapter.tools().get(action_name).await {
-                        crate::tools::redact_params(parameters, tool.sensitive_params())
+                        tool.redact_display_params(parameters)
                     } else {
                         parameters.clone()
                     };
@@ -5680,7 +5680,7 @@ async fn await_thread_outcome(
             // Redact sensitive params before storing/broadcasting
             let redacted_params =
                 if let Some(tool) = state.effect_adapter.tools().get(&action_name).await {
-                    crate::tools::redact_params(&parameters, tool.sensitive_params())
+                    tool.redact_display_params(&parameters)
                 } else {
                     parameters.clone()
                 };
@@ -8565,6 +8565,10 @@ mod tests {
             llm_backend: "nearai".to_string(),
             tenant_rates: Arc::new(crate::tenant::TenantRateRegistry::new(4, 3)),
             runtime_policy: None,
+            retriever: None,
+            embeddings: None,
+            retrieval: Default::default(),
+            container_job_manager: None,
         };
 
         let channels = Arc::new(crate::channels::ChannelManager::new());
@@ -8599,6 +8603,7 @@ mod tests {
                 max_llm_concurrent_per_user: None,
                 max_jobs_concurrent_per_user: None,
                 engine_v2: true,
+                autonomous_sandbox: false,
             },
             deps,
             channels,
@@ -10346,6 +10351,10 @@ mod tests {
             llm_backend: "nearai".to_string(),
             tenant_rates: Arc::new(crate::tenant::TenantRateRegistry::new(4, 3)),
             runtime_policy: None,
+            retriever: None,
+            embeddings: None,
+            retrieval: Default::default(),
+            container_job_manager: None,
         };
 
         let agent = Agent::new(
@@ -10371,6 +10380,7 @@ mod tests {
                 max_llm_concurrent_per_user: None,
                 max_jobs_concurrent_per_user: None,
                 engine_v2: true,
+                autonomous_sandbox: false,
             },
             deps,
             Arc::new(manager),

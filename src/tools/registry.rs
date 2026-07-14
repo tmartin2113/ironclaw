@@ -499,6 +499,19 @@ impl ToolRegistry {
         tracing::debug!("Registered tool_info discovery tool");
     }
 
+    /// Register the `find_tools` keyword-discovery tool.
+    ///
+    /// Requires `Arc<Self>` so the tool can enumerate the full registry at
+    /// call time. Call after `register_builtin_tools()`. This is the
+    /// always-in-core escape hatch for tool retrieval: it lets the model find
+    /// (and then call) tools that per-turn narrowing did not advertise.
+    pub fn register_find_tools(self: &Arc<Self>) {
+        use crate::tools::builtin::FindToolsTool;
+        let tool = FindToolsTool::new(Arc::downgrade(self));
+        self.register_sync(Arc::new(tool));
+        tracing::debug!("Registered find_tools discovery tool");
+    }
+
     /// Register system introspection tools (tools_list, version).
     ///
     /// Requires `Arc<Self>` because `SystemToolsListTool` queries the
@@ -718,6 +731,38 @@ impl ToolRegistry {
         }
 
         tracing::debug!("Registered {} job management tools", job_tool_count);
+    }
+
+    /// Register the generic "run an MCP tool as a background job" tools
+    /// (`tool_job_start`, `tool_job_status`).
+    ///
+    /// `tool_job_status` only needs the context manager, so it is always
+    /// registered. `tool_job_start` additionally needs the scheduler slot (to
+    /// dispatch) and the MCP client store (to check per-server
+    /// `allow_background`); if either is absent it is skipped and only status
+    /// polling is available.
+    pub fn register_mcp_job_tools(
+        &self,
+        context_manager: Arc<ContextManager>,
+        scheduler_slot: Option<crate::tools::builtin::SchedulerSlot>,
+        mcp_client_store: Option<Arc<crate::tools::mcp::McpClientStore>>,
+    ) {
+        self.register_sync(Arc::new(crate::tools::builtin::McpJobStatusTool::new(
+            Arc::clone(&context_manager),
+        )));
+        if let (Some(slot), Some(store)) = (scheduler_slot, mcp_client_store) {
+            let policy = Arc::new(crate::tools::builtin::StoreBackgroundPolicy {
+                client_store: store,
+            });
+            self.register_sync(Arc::new(crate::tools::builtin::CreateMcpJobTool::new(
+                slot, policy,
+            )));
+            tracing::debug!("Registered MCP background-job tools (start + status)");
+        } else {
+            tracing::debug!(
+                "Registered tool_job_status only (no scheduler slot / MCP client store)"
+            );
+        }
     }
 
     /// Register secret management tools (list, delete).

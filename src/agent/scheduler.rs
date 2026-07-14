@@ -9,17 +9,22 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::agent::task::{Task, TaskContext, TaskOutput};
+use crate::channels::IncomingMessage;
 use crate::config::AgentConfig;
 use crate::context::{ContextManager, JobContext, JobState};
 use crate::error::{Error, JobError};
 use crate::extensions::ExtensionManager;
 use crate::hooks::HookRegistry;
+use crate::orchestrator::job_manager::{
+    ContainerJobManager, ContainerState, JobCreationParams, JobMode,
+};
 use crate::tenant::SystemScope;
 use crate::tools::{
     ApprovalContext, ToolRegistry, autonomous_allowed_tool_names, autonomous_unavailable_error,
     prepare_tool_params,
 };
 use crate::worker::job::{Worker, WorkerDeps};
+use crate::worker::mcp_job::{McpCaller, McpJobDeps, McpJobSpec, run_mcp_job};
 use ironclaw_llm::LlmProvider;
 use ironclaw_safety::SafetyLayer;
 
@@ -48,12 +53,97 @@ struct ScheduledSubtask {
     handle: JoinHandle<Result<TaskOutput, Error>>,
 }
 
+/// Prepared inputs for a container job, computed OUTSIDE the `jobs` write lock
+/// (blocking fs + context fetch) and handed to `spawn_container_supervisor`,
+/// which then only spawns the supervisor task under the lock.
+struct ContainerJobPrep {
+    description: String,
+    workspace: std::path::PathBuf,
+    manager: Arc<ContainerJobManager>,
+}
+
 /// Shared scheduler-owned dependencies that are forwarded into autonomous runs.
 pub struct SchedulerDeps {
     pub tools: Arc<ToolRegistry>,
     pub extension_manager: Option<Arc<ExtensionManager>>,
     pub store: Option<SystemScope>,
     pub hooks: Arc<HookRegistry>,
+}
+
+/// How an autonomous job should execute.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ContainerDecision {
+    /// Run on the host, in-process (current behavior; `autonomous_sandbox` off).
+    HostAllowed,
+    /// Route into a worker container (containment on).
+    Containerize,
+    /// Containment is required but no worker manager is available — the job
+    /// MUST NOT fall back to host execution; park it (fail-closed).
+    MustParkFailClosed,
+}
+
+/// Decide how an autonomous job runs. Fail-closed: `autonomous_sandbox` with no
+/// container manager parks the job rather than running it unsandboxed.
+pub(crate) fn should_containerize_autonomous(
+    autonomous_sandbox: bool,
+    has_manager: bool,
+) -> ContainerDecision {
+    if !autonomous_sandbox {
+        ContainerDecision::HostAllowed
+    } else if has_manager {
+        ContainerDecision::Containerize
+    } else {
+        ContainerDecision::MustParkFailClosed
+    }
+}
+
+/// One poll cycle's decision for the container-job supervisor.
+#[derive(Debug)]
+pub(crate) enum SupervisorOutcome {
+    /// Terminal: transition the job to this state (with a reason), tear the
+    /// container down, and stop supervising.
+    Finish(JobState, String),
+    /// The container handle is gone — stop supervising; nothing to reap.
+    Stop,
+    /// Not terminal and not timed out — keep polling.
+    KeepPolling,
+}
+
+/// Decide what the supervisor should do given the container's last observed
+/// state and how long the job has been running.
+///
+/// The elapsed-vs-timeout check is a hard safety net (H9): `ContainerState` only
+/// ever advances Creating → Running → Stopped, so a worker that crashes, OOMs,
+/// or hangs without reporting completion would otherwise leave the supervisor
+/// polling forever and permanently hold a scheduler concurrency slot. Once the
+/// job exceeds `timeout` it is reaped as `Failed` regardless of reported state.
+pub(crate) fn supervisor_poll_outcome(
+    state: Option<ContainerState>,
+    elapsed: Duration,
+    timeout: Duration,
+) -> SupervisorOutcome {
+    // Hard safety net first: reap regardless of reported state once past timeout.
+    if elapsed >= timeout {
+        return SupervisorOutcome::Finish(
+            JobState::Failed,
+            format!(
+                "container job exceeded {}s timeout without completing — reaped",
+                timeout.as_secs()
+            ),
+        );
+    }
+    match state {
+        Some(ContainerState::Stopped) => {
+            SupervisorOutcome::Finish(JobState::Completed, "container job finished".to_string())
+        }
+        Some(ContainerState::Failed) => {
+            SupervisorOutcome::Finish(JobState::Failed, "container job failed".to_string())
+        }
+        // Creating / Running before the deadline → keep supervising.
+        Some(ContainerState::Creating | ContainerState::Running) => SupervisorOutcome::KeepPolling,
+        // Handle gone → nothing left to supervise.
+        None => SupervisorOutcome::Stop,
+    }
 }
 
 /// Schedules and manages parallel job execution.
@@ -74,6 +164,16 @@ pub struct Scheduler {
     /// model-facing tool list filter applies to background jobs too.
     /// `None` in tests / before `Config::with_runtime_overrides` runs.
     runtime_policy: Option<ironclaw_host_api::runtime_policy::EffectiveRuntimePolicy>,
+    /// Caller used by `dispatch_mcp_job` to invoke MCP tools. `None` until
+    /// wired (MCP background jobs disabled). Held as a trait object so it is
+    /// injectable in tests (production wires `StoreMcpCaller`).
+    mcp_caller: Option<Arc<dyn McpCaller>>,
+    /// Injection channel into the agent loop — how a finished MCP job resumes
+    /// the originating thread. Same `mpsc::Sender` the channels feed.
+    inject_tx: Option<mpsc::Sender<IncomingMessage>>,
+    /// Container job manager for autonomous-sandbox routing. `None` = not wired
+    /// (autonomous jobs run on the host). Set via `set_container_job_manager`.
+    container_job_manager: Option<Arc<ContainerJobManager>>,
     /// Running jobs (main LLM-driven jobs).
     jobs: Arc<RwLock<HashMap<Uuid, ScheduledJob>>>,
     /// Running sub-tasks (tool executions, background tasks).
@@ -101,6 +201,9 @@ impl Scheduler {
             sse_tx: None,
             http_interceptor: None,
             runtime_policy: None,
+            mcp_caller: None,
+            inject_tx: None,
+            container_job_manager: None,
             jobs: Arc::new(RwLock::new(HashMap::new())),
             subtasks: Arc::new(RwLock::new(HashMap::new())),
         }
@@ -109,6 +212,24 @@ impl Scheduler {
     /// Set the SSE manager for live job event streaming.
     pub fn set_sse_sender(&mut self, sse: Arc<crate::channels::web::sse::SseManager>) {
         self.sse_tx = Some(sse);
+    }
+
+    /// Wire the container job manager so autonomous jobs are routed into a
+    /// worker container when `agent.autonomous_sandbox` is enabled.
+    pub fn set_container_job_manager(&mut self, mgr: Arc<ContainerJobManager>) {
+        self.container_job_manager = Some(mgr);
+    }
+
+    /// Wire the dependencies MCP background jobs need: the `McpCaller` that
+    /// invokes tools and the injection channel that resumes the originating
+    /// thread on completion. Until this is called, `dispatch_mcp_job` errors.
+    pub fn set_mcp_deps(
+        &mut self,
+        caller: Arc<dyn McpCaller>,
+        inject_tx: mpsc::Sender<IncomingMessage>,
+    ) {
+        self.mcp_caller = Some(caller);
+        self.inject_tx = Some(inject_tx);
     }
 
     /// Set the HTTP interceptor for trace recording/replay.
@@ -251,6 +372,57 @@ impl Scheduler {
         Ok(job_id)
     }
 
+    /// Dispatch a single MCP tool call as a durable background job: persist the
+    /// job (so the runner's FK references are valid) then spawn the non-LLM
+    /// [`run_mcp_job`] runner. Unlike LLM jobs there is no `Worker` and no
+    /// scheduling here — and we do NOT transition to `InProgress`, because
+    /// `run_mcp_job` owns that transition. Returns the new job id.
+    pub async fn dispatch_mcp_job(&self, spec: McpJobSpec) -> Result<Uuid, JobError> {
+        // Check config before creating a job so we never leave an orphan.
+        let caller = self.mcp_caller.clone().ok_or_else(|| JobError::Failed {
+            id: Uuid::nil(),
+            reason: "MCP background jobs are not configured".to_string(),
+        })?;
+
+        let title = format!(
+            "{}{}/{}",
+            crate::worker::mcp_job::MCP_JOB_TITLE_PREFIX,
+            spec.server,
+            spec.tool
+        );
+        let description = format!("Background MCP tool call: {}", spec.tool);
+        let job_id = self
+            .context_manager
+            .create_job_for_user(&spec.user_id, &title, &description)
+            .await?;
+
+        // Persist the `mcp_tool` metadata atomically and read the context back
+        // for an FK-valid DB row before spawning (mirrors `dispatch_job_inner`).
+        let ctx = self
+            .context_manager
+            .update_context_and_get(job_id, |c| {
+                c.metadata = spec.to_metadata();
+            })
+            .await?;
+        if let Some(ref store) = self.store {
+            store.save_job(&ctx).await.map_err(|e| JobError::Failed {
+                id: job_id,
+                reason: format!("failed to persist mcp job: {e}"),
+            })?;
+        }
+
+        let deps = McpJobDeps {
+            context_manager: self.context_manager.clone(),
+            store: self.store.clone(),
+            sse_tx: self.sse_tx.clone(),
+            inject_tx: self.inject_tx.clone(),
+            caller,
+            safety: self.safety.clone(),
+        };
+        tokio::spawn(run_mcp_job(job_id, spec, deps));
+        Ok(job_id)
+    }
+
     async fn autonomous_approval_context(&self, user_id: &str) -> ApprovalContext {
         ApprovalContext::autonomous_with_tools(
             autonomous_allowed_tool_names(&self.tools, self.extension_manager.as_ref(), user_id)
@@ -269,6 +441,26 @@ impl Scheduler {
         job_id: Uuid,
         approval_context: Option<ApprovalContext>,
     ) -> Result<(), JobError> {
+        // Route decision depends only on config + manager presence, both
+        // available without any lock — compute it up front so container prep
+        // (blocking fs + context I/O) happens OUTSIDE the `jobs` write lock.
+        let decision = should_containerize_autonomous(
+            self.config.autonomous_sandbox,
+            self.container_job_manager.is_some(),
+        );
+
+        // For the container path, do the blocking workspace creation and the
+        // context fetch BEFORE taking the `jobs` write lock. Holding the write
+        // lock across disk + DB I/O would serialize all job scheduling behind
+        // it (see src/agent/CLAUDE.md: callers must not hold other locks). The
+        // prepared inputs are owned values with no dependency on the `jobs`
+        // map, so moving them out does not affect check-insert atomicity.
+        let container_prep = if matches!(decision, ContainerDecision::Containerize) {
+            Some(self.prepare_container_job(job_id).await?)
+        } else {
+            None
+        };
+
         // Hold write lock for the entire check-insert sequence to prevent
         // TOCTOU races where two concurrent calls both pass the checks.
         {
@@ -312,41 +504,65 @@ impl Scheduler {
                     reason: s,
                 })?;
 
-            // Create worker channel
-            let (tx, rx) = mpsc::channel(16);
+            // Route: host (default) vs contained worker container vs
+            // fail-closed park (containment required but unavailable). The
+            // decision was computed above the lock; container prep (if any) is
+            // already done and carried in `container_prep`.
+            match decision {
+                ContainerDecision::HostAllowed => {
+                    // Create worker channel
+                    let (tx, rx) = mpsc::channel(16);
 
-            // Create worker with shared dependencies
-            let deps = WorkerDeps {
-                context_manager: self.context_manager.clone(),
-                llm: self.llm.clone(),
-                safety: self.safety.clone(),
-                tools: self.tools.clone(),
-                store: self.store.clone(),
-                hooks: self.hooks.clone(),
-                timeout: self.config.job_timeout,
-                use_planning: self.config.use_planning,
-                sse_tx: self.sse_tx.clone(),
-                approval_context,
-                http_interceptor: self.http_interceptor.clone(),
-                multi_tenant: self.config.multi_tenant,
-                runtime_policy: self.runtime_policy.clone(),
-            };
-            let worker = Worker::new(job_id, deps);
+                    // Create worker with shared dependencies
+                    let deps = WorkerDeps {
+                        context_manager: self.context_manager.clone(),
+                        llm: self.llm.clone(),
+                        safety: self.safety.clone(),
+                        tools: self.tools.clone(),
+                        store: self.store.clone(),
+                        hooks: self.hooks.clone(),
+                        timeout: self.config.job_timeout,
+                        use_planning: self.config.use_planning,
+                        sse_tx: self.sse_tx.clone(),
+                        approval_context,
+                        http_interceptor: self.http_interceptor.clone(),
+                        multi_tenant: self.config.multi_tenant,
+                        runtime_policy: self.runtime_policy.clone(),
+                    };
+                    let worker = Worker::new(job_id, deps);
 
-            // Spawn worker task
-            let handle = tokio::spawn(async move {
-                if let Err(e) = worker.run(rx).await {
-                    tracing::error!("Worker for job {} failed: {}", job_id, e);
+                    // Spawn worker task
+                    let handle = tokio::spawn(async move {
+                        if let Err(e) = worker.run(rx).await {
+                            tracing::error!("Worker for job {} failed: {}", job_id, e);
+                        }
+                    });
+
+                    // Start the worker
+                    if tx.send(WorkerMessage::Start).await.is_err() {
+                        tracing::error!(job_id = %job_id, "Worker died before receiving Start message");
+                    }
+
+                    // Insert while still holding the write lock
+                    jobs.insert(job_id, ScheduledJob { handle, tx });
                 }
-            });
-
-            // Start the worker
-            if tx.send(WorkerMessage::Start).await.is_err() {
-                tracing::error!(job_id = %job_id, "Worker died before receiving Start message");
+                ContainerDecision::Containerize => {
+                    // Run inside a worker container behind a local supervisor
+                    // task that presents the same ScheduledJob shape. The
+                    // workspace + description were prepared above the lock;
+                    // `spawn_container_supervisor` only spawns the task here (no
+                    // blocking fs / context I/O under the lock).
+                    let prep = container_prep.ok_or(JobError::NotFound { id: job_id })?;
+                    let scheduled = self.spawn_container_supervisor(job_id, prep);
+                    jobs.insert(job_id, scheduled);
+                }
+                ContainerDecision::MustParkFailClosed => {
+                    // Do NOT run unsandboxed. Release the lock and park.
+                    drop(jobs);
+                    self.park_autonomous_job(job_id).await;
+                    return Ok(());
+                }
             }
-
-            // Insert while still holding the write lock
-            jobs.insert(job_id, ScheduledJob { handle, tx });
         }
 
         // Cleanup task for this job to avoid capacity leaks
@@ -372,6 +588,194 @@ impl Scheduler {
 
         tracing::info!("Scheduled job {} for execution", job_id);
         Ok(())
+    }
+
+    /// Fail-closed handling: an autonomous job requires containment but no
+    /// worker manager is available. It must NOT run on the host — mark it
+    /// Failed with a clear reason and log for the operator.
+    async fn park_autonomous_job(&self, job_id: Uuid) {
+        tracing::warn!(
+            job_id = %job_id,
+            "autonomous_sandbox is on but no container manager is wired — parking job (fail-closed; NOT run on host)"
+        );
+        let _ = self
+            .context_manager
+            .update_context(job_id, |c| {
+                c.transition_to(
+                    JobState::Failed,
+                    Some(
+                        "parked: autonomous containment required but no sandbox is available"
+                            .to_string(),
+                    ),
+                )
+            })
+            .await;
+    }
+
+    /// Blocking/async preparation for a container job, done BEFORE the `jobs`
+    /// write lock is taken so disk + DB I/O never serializes job scheduling.
+    ///
+    /// Fetches the job context (for description) and creates the per-job
+    /// workspace with async fs. Returns owned inputs that
+    /// `spawn_container_supervisor` consumes without any further I/O. Keeping
+    /// this off the lock preserves check-insert atomicity: the returned values
+    /// don't depend on the `jobs` map.
+    async fn prepare_container_job(&self, job_id: Uuid) -> Result<ContainerJobPrep, JobError> {
+        let ctx = match self.context_manager.get_context(job_id).await {
+            Ok(c) => c,
+            Err(_) => return Err(JobError::NotFound { id: job_id }),
+        };
+        let description = ctx.description.clone();
+        let user_id = ctx.user_id.clone();
+
+        // Per-job workspace under ~/.ironclaw/projects/<user>/<job_id>/ — the
+        // only host path the container bind-mounts. Async fs so it never blocks
+        // the executor (and, above the lock, never blocks other schedulers).
+        let workspace = crate::bootstrap::ironclaw_base_dir()
+            .join("projects")
+            .join(&user_id)
+            .join(job_id.to_string());
+        tokio::fs::create_dir_all(&workspace)
+            .await
+            .map_err(|e| JobError::ContextError {
+                id: job_id,
+                reason: format!("create workspace {}: {e}", workspace.display()),
+            })?;
+
+        let manager = Arc::clone(
+            self.container_job_manager
+                .as_ref()
+                .ok_or(JobError::NotFound { id: job_id })?,
+        );
+
+        Ok(ContainerJobPrep {
+            description,
+            workspace,
+            manager,
+        })
+    }
+
+    /// Run an autonomous job inside a worker container behind a local
+    /// supervisor task. The supervisor presents the same
+    /// `ScheduledJob { handle, tx }` shape as a host worker, so the scheduler's
+    /// concurrency counting, per-job cleanup, listing, and stop all work
+    /// unchanged — the container just runs behind a task that looks like a
+    /// worker. Only reached when a container manager is present (the decision
+    /// helper guarantees it).
+    ///
+    /// Synchronous: all blocking fs + context I/O is done up front in
+    /// `prepare_container_job` (above the `jobs` write lock). This function only
+    /// spawns the supervisor task, so it is safe to call while holding the lock.
+    fn spawn_container_supervisor(&self, job_id: Uuid, prep: ContainerJobPrep) -> ScheduledJob {
+        let ContainerJobPrep {
+            description,
+            workspace,
+            manager,
+        } = prep;
+        let context_manager = self.context_manager.clone();
+        // Wall-clock deadline mirrors the host worker's `timeout` (WorkerDeps),
+        // which the container path can't pass into the worker directly. (H9)
+        let job_timeout = self.config.job_timeout;
+        let (tx, mut rx) = mpsc::channel::<WorkerMessage>(16);
+
+        let handle = tokio::spawn(async move {
+            // Launch the container job.
+            if let Err(e) = manager
+                .create_job(
+                    job_id,
+                    &description,
+                    Some(workspace),
+                    JobMode::Worker,
+                    JobCreationParams {
+                        credential_grants: Vec::new(),
+                        mcp_servers: None,
+                        max_iterations: None,
+                        acp_agent: None,
+                        master_mcp_config: None,
+                    },
+                )
+                .await
+            {
+                tracing::error!(job_id = %job_id, "container job create failed: {e}");
+                // Finalize to Failed in the store; a dropped write would leave
+                // the job InProgress with no trace, so log both the lookup
+                // error and any transition error.
+                match context_manager
+                    .update_context(job_id, |c| {
+                        c.transition_to(
+                            JobState::Failed,
+                            Some(format!("container create failed: {e}")),
+                        )
+                    })
+                    .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(transition_err)) => {
+                        tracing::warn!(job_id = %job_id, "failed to transition job to Failed after container create failure: {transition_err}");
+                    }
+                    Err(update_err) => {
+                        tracing::warn!(job_id = %job_id, "failed to persist Failed state after container create failure: {update_err}");
+                    }
+                }
+                return;
+            }
+
+            // Supervise: poll for a terminal container state or the deadline, or
+            // handle Stop. `started` anchors the wall-clock timeout (H9).
+            let started = tokio::time::Instant::now();
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                tokio::select! {
+                    msg = rx.recv() => match msg {
+                        Some(WorkerMessage::Stop) | None => {
+                            if let Err(e) = manager.stop_job(job_id).await {
+                                tracing::warn!(job_id = %job_id, "failed to stop container on Stop signal: {e}");
+                            }
+                            manager.cleanup_job(job_id).await;
+                            break;
+                        }
+                        // Ping/Start/UserMessage are no-ops for container jobs.
+                        _ => {}
+                    },
+                    _ = ticker.tick() => {
+                        let state = manager.get_handle(job_id).await.map(|h| h.state);
+                        match supervisor_poll_outcome(state, started.elapsed(), job_timeout) {
+                            SupervisorOutcome::Finish(final_state, reason) => {
+                                // Finalize in the store; a dropped finalize would
+                                // leave the job InProgress with no trace, so log
+                                // both the lookup and any transition error.
+                                match context_manager
+                                    .update_context(job_id, |c| {
+                                        c.transition_to(final_state, Some(reason.clone()))
+                                    })
+                                    .await
+                                {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(transition_err)) => {
+                                        tracing::warn!(job_id = %job_id, "failed to finalize container job to {final_state:?}: {transition_err}");
+                                    }
+                                    Err(update_err) => {
+                                        tracing::warn!(job_id = %job_id, "failed to persist finalize state for container job: {update_err}");
+                                    }
+                                }
+                                // Always tear the container down — on a timeout the
+                                // worker is still running and MUST be killed, not
+                                // just detached, or it keeps consuming the host.
+                                if let Err(e) = manager.stop_job(job_id).await {
+                                    tracing::warn!(job_id = %job_id, "failed to stop container on finalize: {e}");
+                                }
+                                manager.cleanup_job(job_id).await;
+                                break;
+                            }
+                            SupervisorOutcome::Stop => break,
+                            SupervisorOutcome::KeepPolling => {}
+                        }
+                    },
+                }
+            }
+        });
+
+        ScheduledJob { handle, tx }
     }
 
     /// Schedule a sub-task from within a worker.
@@ -759,6 +1163,81 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autonomous_routing_decision_matrix() {
+        // Flag off → host path, regardless of manager (back-compat).
+        assert_eq!(
+            should_containerize_autonomous(false, false),
+            ContainerDecision::HostAllowed
+        );
+        assert_eq!(
+            should_containerize_autonomous(false, true),
+            ContainerDecision::HostAllowed
+        );
+        // Flag on + manager present → containerize.
+        assert_eq!(
+            should_containerize_autonomous(true, true),
+            ContainerDecision::Containerize
+        );
+        // Flag on + NO manager → fail-closed park (must never run on host).
+        assert_eq!(
+            should_containerize_autonomous(true, false),
+            ContainerDecision::MustParkFailClosed
+        );
+    }
+
+    #[test]
+    fn supervisor_reaps_hung_container_on_timeout() {
+        // H9: a container still "Running" (or whose handle has vanished) past the
+        // job timeout must be reaped as Failed so its scheduler slot is freed —
+        // otherwise a crashed/hung worker leaks the slot forever.
+        let timeout = Duration::from_secs(30);
+        let at_deadline = supervisor_poll_outcome(
+            Some(ContainerState::Running),
+            Duration::from_secs(30),
+            timeout,
+        );
+        assert!(
+            matches!(at_deadline, SupervisorOutcome::Finish(JobState::Failed, _)),
+            "expected Failed reap at the deadline, got {at_deadline:?}"
+        );
+        let past_deadline = supervisor_poll_outcome(None, Duration::from_secs(120), timeout);
+        assert!(
+            matches!(
+                past_deadline,
+                SupervisorOutcome::Finish(JobState::Failed, _)
+            ),
+            "timeout must win even when the handle is already gone, got {past_deadline:?}"
+        );
+    }
+
+    #[test]
+    fn supervisor_maps_container_states_before_timeout() {
+        let timeout = Duration::from_secs(300);
+        let short = Duration::from_secs(5);
+        assert!(matches!(
+            supervisor_poll_outcome(Some(ContainerState::Stopped), short, timeout),
+            SupervisorOutcome::Finish(JobState::Completed, _)
+        ));
+        assert!(matches!(
+            supervisor_poll_outcome(Some(ContainerState::Failed), short, timeout),
+            SupervisorOutcome::Finish(JobState::Failed, _)
+        ));
+        assert!(matches!(
+            supervisor_poll_outcome(Some(ContainerState::Running), short, timeout),
+            SupervisorOutcome::KeepPolling
+        ));
+        assert!(matches!(
+            supervisor_poll_outcome(Some(ContainerState::Creating), short, timeout),
+            SupervisorOutcome::KeepPolling
+        ));
+        // Handle vanished before the deadline → stop supervising, nothing to reap.
+        assert!(matches!(
+            supervisor_poll_outcome(None, short, timeout),
+            SupervisorOutcome::Stop
+        ));
+    }
     use crate::config::SafetyConfig;
     use crate::tools::{ApprovalRequirement, Tool, ToolError, ToolOutput};
     use ironclaw_llm::{
@@ -823,6 +1302,7 @@ mod tests {
             max_llm_concurrent_per_user: None,
             max_jobs_concurrent_per_user: None,
             engine_v2: false,
+            autonomous_sandbox: false,
         };
         let cm = Arc::new(ContextManager::new(5));
         let llm: Arc<dyn LlmProvider> = Arc::new(StubLlm);
@@ -928,6 +1408,83 @@ mod tests {
         assert!(ctx.metadata.is_null() || ctx.metadata == serde_json::json!({})); // safety: test code
         // No user tokens AND unlimited config means max_tokens stays at default
         assert_eq!(ctx.max_tokens, 0, "unlimited config"); // safety: test code
+    }
+
+    #[tokio::test]
+    async fn schedule_host_path_registers_job_in_jobs_map() {
+        // Regression guard for the MED-1 lock-scope refactor: with
+        // autonomous_sandbox off (HostAllowed), the check-insert under the
+        // `jobs` write lock must still register the job. The StubLlm worker
+        // will fail its first LLM call, but scheduling (insert) happens before
+        // any worker output, so the job is registered synchronously.
+        let sched = make_test_scheduler(0);
+        let job_id = sched
+            .dispatch_job("user1", "test", "desc", None)
+            .await
+            .unwrap();
+        assert!(
+            sched.is_running(job_id).await,
+            "host-path job must be registered in the jobs map after dispatch"
+        );
+    }
+
+    fn test_mcp_spec() -> McpJobSpec {
+        McpJobSpec {
+            server: "msbsandbox".into(),
+            tool: "run_python".into(),
+            params: serde_json::json!({"code":"print(1)"}),
+            user_id: "u1".into(),
+            channel: "gateway".into(),
+            thread_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_mcp_job_creates_completes_and_injects() {
+        struct FakeCaller;
+        #[async_trait::async_trait]
+        impl McpCaller for FakeCaller {
+            async fn call(
+                &self,
+                _user_id: &str,
+                _server: &str,
+                _tool: &str,
+                _params: serde_json::Value,
+            ) -> Result<String, String> {
+                Ok("RESULT_OK".into())
+            }
+        }
+
+        let mut sched = make_test_scheduler(0);
+        let (tx, mut rx) = mpsc::channel(4);
+        sched.set_mcp_deps(Arc::new(FakeCaller), tx);
+
+        let job_id = sched.dispatch_mcp_job(test_mcp_spec()).await.unwrap();
+
+        // Dispatch tagged the job with the mcp_tool mode.
+        let ctx = sched.context_manager.get_context(job_id).await.unwrap();
+        assert_eq!(
+            ctx.metadata.get("mode").and_then(|v| v.as_str()),
+            Some("mcp_tool")
+        );
+
+        // The spawned runner completes and injects the wrapped result — waiting
+        // on the inject channel is the completion signal.
+        let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("runner should inject within 5s")
+            .expect("an inject message");
+        assert!(msg.content.contains("RESULT_OK"), "body: {}", msg.content);
+
+        let ctx = sched.context_manager.get_context(job_id).await.unwrap();
+        assert_eq!(ctx.state, JobState::Completed);
+    }
+
+    #[tokio::test]
+    async fn dispatch_mcp_job_without_caller_errors() {
+        // No set_mcp_deps → MCP jobs unconfigured → clean error, no orphan job.
+        let sched = make_test_scheduler(0);
+        assert!(sched.dispatch_mcp_job(test_mcp_spec()).await.is_err());
     }
 
     #[test]

@@ -528,6 +528,16 @@ pub struct AgentDeps {
     /// hosted-multi-tenant deployments cannot expose provider-host shell
     /// affordances to the model.
     pub runtime_policy: Option<ironclaw_host_api::runtime_policy::EffectiveRuntimePolicy>,
+    /// Per-turn semantic tool retriever. `None` disables retrieval (fall back to all tools).
+    pub retriever: Option<Arc<crate::tools::retrieval::ToolRetriever>>,
+    /// Embeddings provider used to embed the per-turn message for retrieval.
+    pub embeddings: Option<Arc<dyn ironclaw_embeddings::EmbeddingProvider>>,
+    /// Resolved retrieval config (enabled flag, top_k, min_score, core set).
+    pub retrieval: crate::config::RetrievalConfig,
+    /// Container job manager, wired when the sandbox/orchestrator path is
+    /// active. Enables `agent.autonomous_sandbox` routing; `None` = autonomous
+    /// jobs run on the host.
+    pub container_job_manager: Option<Arc<crate::orchestrator::job_manager::ContainerJobManager>>,
 }
 
 /// The main agent that coordinates all components.
@@ -585,6 +595,30 @@ impl Agent {
 
         let session_manager = session_manager.unwrap_or_else(|| Arc::new(SessionManager::new()));
 
+        // Wire episodic memory: summarize conversations on idle-prune. Only when
+        // a workspace is present (the store target); the cheap LLM is preferred
+        // for this lightweight summarization, falling back to the main model.
+        // The setter takes `&self`, so it works on the already-shared `Arc`.
+        if let Some(ws) = deps.workspace.clone() {
+            let llm = deps.cheap_llm.clone().unwrap_or_else(|| deps.llm.clone());
+            let memory =
+                Arc::new(crate::agent::session_memory::SessionMemory::new(llm, ws));
+            session_manager.set_session_memory(memory.clone());
+
+            // Startup backstop sweep: summarize any recently-ended conversation
+            // that was never summarized (e.g. a crash before idle-prune). Only
+            // when a raw store is present; fire-and-forget + fail-soft.
+            if let Some(db) = deps.store.clone() {
+                tokio::spawn(async move {
+                    let since = chrono::Utc::now() - chrono::Duration::hours(24);
+                    let n = memory.sweep(&db, since).await;
+                    if n > 0 {
+                        tracing::debug!("startup: episodic sweep summarized {n} conversation(s)");
+                    }
+                });
+            }
+        }
+
         let mut scheduler = Scheduler::new(
             config.clone(),
             context_manager.clone(),
@@ -611,6 +645,20 @@ impl Agent {
             // workers see the same model-facing tool surface as the
             // dispatcher (#3243 HIGH iteration-2 gap).
             scheduler.set_runtime_policy(policy.clone());
+        }
+        // Wire MCP background jobs: the caller resolves per-user MCP clients via
+        // the extension manager's shared store, and finished jobs resume the
+        // originating thread through the channels' inject channel. Both are
+        // available here, before the scheduler is shared as an `Arc`.
+        if let Some(ref em) = deps.extension_manager {
+            let caller: Arc<dyn crate::worker::mcp_job::McpCaller> =
+                Arc::new(crate::worker::mcp_job::StoreMcpCaller {
+                    client_store: em.mcp_client_store(),
+                });
+            scheduler.set_mcp_deps(caller, channels.inject_sender());
+        }
+        if let Some(ref jm) = deps.container_job_manager {
+            scheduler.set_container_job_manager(Arc::clone(jm));
         }
         let scheduler = Arc::new(scheduler);
 
@@ -1291,6 +1339,20 @@ impl Agent {
                             None
                         }
                     } else {
+                        // Episodic-memory backstop sweep on each heartbeat tick,
+                        // wired only when both a workspace and a raw store exist.
+                        let session_memory = self.deps.store.as_ref().map(|db| {
+                            let llm = self
+                                .deps
+                                .cheap_llm
+                                .clone()
+                                .unwrap_or_else(|| self.deps.llm.clone());
+                            let mem = Arc::new(crate::agent::session_memory::SessionMemory::new(
+                                llm,
+                                workspace.clone(),
+                            ));
+                            (mem, Arc::clone(db))
+                        });
                         Some(spawn_heartbeat(
                             config,
                             hygiene,
@@ -1298,6 +1360,7 @@ impl Agent {
                             self.cheap_llm().clone(),
                             Some(notify_tx),
                             self.system_store(),
+                            session_memory,
                         ))
                     }
                 } else {
@@ -2637,6 +2700,10 @@ mod tests {
             llm_backend: "nearai".to_string(),
             tenant_rates: Arc::new(crate::tenant::TenantRateRegistry::new(4, 3)),
             runtime_policy: None,
+            retriever: None,
+            embeddings: None,
+            retrieval: Default::default(),
+            container_job_manager: None,
         };
 
         Agent::new(
@@ -2662,6 +2729,7 @@ mod tests {
                 max_llm_concurrent_per_user: None,
                 max_jobs_concurrent_per_user: None,
                 engine_v2: false,
+                autonomous_sandbox: false,
             },
             deps,
             Arc::new(crate::channels::ChannelManager::new()),

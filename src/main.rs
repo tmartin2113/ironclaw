@@ -610,7 +610,7 @@ async fn async_main() -> anyhow::Result<()> {
 
         let tui_channel = ironclaw::channels::TuiChannel::new(
             config.owner_id.clone(),
-            env!("CARGO_PKG_VERSION"),
+            ironclaw::cli::full_version(),
             current_model,
         )
         .with_context_window(context_window.unwrap_or(128_000))
@@ -879,6 +879,29 @@ async fn async_main() -> anyhow::Result<()> {
         components.secrets_store.clone(),
     );
 
+    // Generic MCP-as-background-job tools. `tool_job_start` needs the shared
+    // MCP client store (owned by the extension manager) for the per-server
+    // `allow_background` check; falls back to status-only without it.
+    components.tools.register_mcp_job_tools(
+        Arc::clone(&components.context_manager),
+        Some(scheduler_slot.clone()),
+        components
+            .extension_manager
+            .as_ref()
+            .map(|em| em.mcp_client_store()),
+    );
+
+    // Reconcile MCP jobs left in-flight by a previous run: their in-memory
+    // runner died with the process, so mark them Stuck for self-repair.
+    if let Some(ref db) = components.db {
+        let store = ironclaw::tenant::SystemScope::new(Arc::clone(db));
+        match ironclaw::worker::mcp_job::reconcile_orphaned_mcp_jobs(&store).await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("Reconciled {n} orphaned in-flight MCP job(s) to Stuck"),
+            Err(e) => tracing::warn!("MCP job startup reconcile failed: {e}"),
+        }
+    }
+
     // ── Gateway channel ────────────────────────────────────────────────
 
     let mut gateway_url: Option<String> = None;
@@ -1080,11 +1103,18 @@ async fn async_main() -> anyhow::Result<()> {
             }
         }
 
+        // The gateway URL carries the bearer token. Showing it in full is a
+        // convenience when starting interactively, but as a headless service the
+        // banner is captured by journald — so redact the token unless stdout is a
+        // TTY. The token is always retrievable from GATEWAY_AUTH_TOKEN in the env.
+        let token_display = if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+            gw.auth_token().to_string()
+        } else {
+            "<redacted — see GATEWAY_AUTH_TOKEN in .env>".to_string()
+        };
         gateway_url = Some(format!(
             "http://{}:{}/?token={}",
-            gw_config.host,
-            gw_config.port,
-            gw.auth_token()
+            gw_config.host, gw_config.port, token_display
         ));
 
         tracing::debug!("Web UI: http://{}:{}/", gw_config.host, gw_config.port);
@@ -1321,6 +1351,13 @@ async fn async_main() -> anyhow::Result<()> {
         ))
     });
 
+    let retriever = ironclaw::tools::retrieval::build_if_enabled(
+        &components.tools,
+        components.embeddings.as_ref(),
+        &config.retrieval,
+    )
+    .await;
+
     let deps = AgentDeps {
         owner_id: config.owner_id.clone(),
         settings_store: components.settings_store.clone(),
@@ -1367,6 +1404,10 @@ async fn async_main() -> anyhow::Result<()> {
         // capabilities (e.g. provider-host shell under hosted multi-tenant)
         // are hidden before the model call. (#3045 PR 4 + PR 5).
         runtime_policy: Some(config.runtime.effective_policy.clone()),
+        retriever,
+        embeddings: components.embeddings.clone(),
+        retrieval: config.retrieval.clone(),
+        container_job_manager: container_job_manager.clone(),
     };
 
     let channels_for_warnings = Arc::clone(&channels);

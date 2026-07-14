@@ -60,8 +60,50 @@ pub use status::run_status_command;
 pub use tool::{ToolCommand, run_tool_command};
 
 use std::sync::Arc;
+use std::sync::LazyLock;
 
 use clap::{ColorChoice, Parser, Subcommand};
+
+/// Build the user-facing version string from the semver plus optional git
+/// provenance.
+///
+/// - `semver`: always the crate version (`CARGO_PKG_VERSION`).
+/// - `commit_hash`: `Some(short_hash)` when the build carried git metadata,
+///   `None` for a tagged release or a build without git (falls back to the
+///   bare semver).
+/// - `dirty`: whether the working tree had uncommitted changes.
+///
+/// Examples: `0.29.1`, `0.29.1 (a1b2c3d)`, `0.29.1 (a1b2c3d-dirty)`.
+fn version_string(semver: &str, commit_hash: Option<&str>, dirty: bool) -> String {
+    match commit_hash {
+        Some(hash) if !hash.is_empty() => {
+            if dirty {
+                format!("{semver} ({hash}-dirty)")
+            } else {
+                format!("{semver} ({hash})")
+            }
+        }
+        _ => semver.to_string(),
+    }
+}
+
+/// The enriched `--version` string, computed once from compile-time git
+/// metadata emitted by `build.rs`. `GIT_COMMIT_HASH` is emitted empty for
+/// tagged releases and absent for builds without git — both fall back to the
+/// bare semver via `version_string`.
+static FULL_VERSION: LazyLock<String> = LazyLock::new(|| {
+    version_string(
+        env!("CARGO_PKG_VERSION"),
+        option_env!("GIT_COMMIT_HASH"),
+        option_env!("GIT_DIRTY") == Some("true"),
+    )
+});
+
+/// `&'static str` view of [`FULL_VERSION`] for clap's `version` attribute,
+/// which requires an expression yielding a static string.
+pub fn full_version() -> &'static str {
+    &FULL_VERSION
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "ironclaw")]
@@ -80,7 +122,7 @@ use clap::{ColorChoice, Parser, Subcommand};
        ironclaw models status        # Show current provider and model\n  \
        ironclaw models list          # List available providers\n\n\
      Use 'ironclaw <subcommand> --help' for details on any command.")]
-#[command(version)]
+#[command(version = full_version())]
 #[command(color = ColorChoice::Auto)] // Enable auto-color for help (if the terminal supports it)
 pub struct Cli {
     #[command(subcommand)]
@@ -529,10 +571,42 @@ mod tests {
     #[test]
     fn test_version() {
         let cmd = Cli::command();
-        assert_eq!(
-            cmd.get_version().unwrap_or("unknown"),
-            env!("CARGO_PKG_VERSION")
+        // The clap version is now the enriched provenance string, which always
+        // begins with the bare semver and equals `full_version()`.
+        let version = cmd.get_version().unwrap_or("unknown");
+        assert_eq!(version, full_version());
+        assert!(
+            version.starts_with(env!("CARGO_PKG_VERSION")),
+            "version {version:?} must start with the crate semver"
         );
+    }
+
+    #[test]
+    fn test_version_string_includes_commit_hash() {
+        assert_eq!(
+            version_string("0.29.1", Some("a1b2c3d"), false),
+            "0.29.1 (a1b2c3d)"
+        );
+    }
+
+    #[test]
+    fn test_version_string_appends_dirty_suffix() {
+        assert_eq!(
+            version_string("0.29.1", Some("a1b2c3d"), true),
+            "0.29.1 (a1b2c3d-dirty)"
+        );
+    }
+
+    #[test]
+    fn test_version_string_falls_back_to_bare_semver() {
+        // No git metadata (build without git).
+        assert_eq!(version_string("0.29.1", None, false), "0.29.1");
+        // Dirty flag is irrelevant when there is no hash.
+        assert_eq!(version_string("0.29.1", None, true), "0.29.1");
+        // Empty hash (tagged release: build.rs emits GIT_COMMIT_HASH="")
+        // also falls back to the bare semver.
+        assert_eq!(version_string("0.29.1", Some(""), false), "0.29.1");
+        assert_eq!(version_string("0.29.1", Some(""), true), "0.29.1");
     }
 
     #[test]

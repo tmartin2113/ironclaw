@@ -611,9 +611,10 @@ pub struct AgentSettings {
     #[serde(default = "default_stuck_threshold")]
     pub stuck_threshold_secs: u64,
 
-    /// Whether to use planning before tool execution.
-    #[serde(default = "default_true")]
-    pub use_planning: bool,
+    /// Whether to use planning before tool execution. `None` = unset (resolve
+    /// via `AGENT_USE_PLANNING` / the config default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_planning: Option<bool>,
 
     /// Self-repair check interval in seconds.
     #[serde(default = "default_repair_interval")]
@@ -632,9 +633,17 @@ pub struct AgentSettings {
     #[serde(default = "default_max_tool_iterations")]
     pub max_tool_iterations: usize,
 
-    /// When true, skip tool approval checks entirely. For benchmarks/CI.
-    #[serde(default)]
-    pub auto_approve_tools: bool,
+    /// When true, skip tool approval checks entirely. `None` = unset (resolve
+    /// via `AGENT_AUTO_APPROVE_TOOLS` / the config default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_approve_tools: Option<bool>,
+
+    /// Run autonomous jobs (background `/job` + routines→`full_job`) inside the
+    /// container worker instead of on the host. Independent of the interactive
+    /// `sandbox.enabled` guard. `None` = unset (resolve via `AUTONOMOUS_SANDBOX`
+    /// / the config default of off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomous_sandbox: Option<bool>,
 
     /// Default timezone for new sessions (IANA name, e.g. "America/New_York").
     #[serde(default = "default_timezone")]
@@ -692,12 +701,13 @@ impl Default for AgentSettings {
             max_parallel_jobs: default_max_parallel_jobs(),
             job_timeout_secs: default_job_timeout(),
             stuck_threshold_secs: default_stuck_threshold(),
-            use_planning: true,
+            use_planning: None,
             repair_check_interval_secs: default_repair_interval(),
             max_repair_attempts: default_max_repair_attempts(),
             session_idle_timeout_secs: default_session_idle_timeout(),
             max_tool_iterations: default_max_tool_iterations(),
-            auto_approve_tools: false,
+            auto_approve_tools: None,
+            autonomous_sandbox: None,
             default_timezone: default_timezone(),
             max_tokens_per_job: 0,
         }

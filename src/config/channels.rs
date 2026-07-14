@@ -289,9 +289,28 @@ impl ChannelsConfig {
                 None
             };
 
+            let gateway_host = db_first_optional_string(&cs.gateway_host, "GATEWAY_HOST")?
+                .unwrap_or_else(|| "127.0.0.1".to_string());
+            // Security floor: refuse a wildcard bind (all interfaces =
+            // LAN/public exposure) unless the operator explicitly opts in.
+            // A specific IP (loopback, LAN, or the tailnet address the live
+            // deploy binds) is always allowed.
+            if is_wildcard_bind(&gateway_host)
+                && !parse_bool_env("GATEWAY_ALLOW_WILDCARD_BIND", false)?
+            {
+                return Err(ConfigError::InvalidValue {
+                    key: "GATEWAY_HOST".to_string(),
+                    message: format!(
+                        "refusing to bind the gateway to wildcard address '{gateway_host}' \
+                         (all interfaces = LAN/public exposure). Bind a specific address \
+                         (e.g. 127.0.0.1 or a tailnet IP), or set \
+                         GATEWAY_ALLOW_WILDCARD_BIND=true to opt in explicitly."
+                    ),
+                });
+            }
+
             Some(GatewayConfig {
-                host: db_first_optional_string(&cs.gateway_host, "GATEWAY_HOST")?
-                    .unwrap_or_else(|| "127.0.0.1".to_string()),
+                host: gateway_host,
                 port: {
                     // defaults.gateway_port is None, so any Some(..) is an explicit DB override.
                     if let Some(ref db_port) = cs.gateway_port {
@@ -531,6 +550,23 @@ pub fn validate_telegram_v1_v2_exclusivity(
         });
     }
     Ok(())
+}
+
+/// Returns `true` when `host` is a wildcard bind address that exposes the
+/// gateway on every interface (`0.0.0.0`, `::`, `[::]`, `*`).
+///
+/// A specific address — loopback (`127.0.0.1`, `::1`), a private/LAN IP, or
+/// the tailnet IP the live deploy binds (`100.72.16.52`) — is NOT a wildcard
+/// and returns `false`. Surrounding brackets and whitespace are trimmed so
+/// `[::]` and ` :: ` are recognized.
+pub(crate) fn is_wildcard_bind(host: &str) -> bool {
+    let trimmed = host.trim();
+    // Strip a single pair of IPv6 brackets (e.g. `[::]` -> `::`).
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    matches!(unbracketed, "0.0.0.0" | "::" | "*")
 }
 
 #[cfg(test)]
@@ -852,6 +888,68 @@ mod tests {
         unsafe {
             std::env::remove_var("GATEWAY_ENABLED");
             std::env::remove_var("SSE_BROADCAST_BUFFER");
+        }
+    }
+
+    #[test]
+    fn is_wildcard_bind_matches_wildcards() {
+        assert!(is_wildcard_bind("0.0.0.0"));
+        assert!(is_wildcard_bind("::"));
+        assert!(is_wildcard_bind("[::]"));
+        assert!(is_wildcard_bind("*"));
+        // Trimming: surrounding whitespace and brackets are ignored.
+        assert!(is_wildcard_bind(" 0.0.0.0 "));
+        assert!(is_wildcard_bind(" :: "));
+    }
+
+    #[test]
+    fn is_wildcard_bind_allows_specific_addresses() {
+        assert!(!is_wildcard_bind("127.0.0.1"));
+        assert!(!is_wildcard_bind("::1"));
+        assert!(!is_wildcard_bind("[::1]"));
+        // Tailnet IP the live deploy binds — must NOT be treated as wildcard.
+        assert!(!is_wildcard_bind("100.72.16.52"));
+        assert!(!is_wildcard_bind("192.168.1.10"));
+        assert!(!is_wildcard_bind(""));
+    }
+
+    #[test]
+    fn gateway_wildcard_bind_refused_without_optin() {
+        let _guard = lock_env();
+        let settings = Settings::default();
+
+        // SAFETY: under ENV_MUTEX
+        unsafe {
+            std::env::set_var("GATEWAY_ENABLED", "true");
+            std::env::set_var("GATEWAY_HOST", "0.0.0.0");
+            std::env::remove_var("GATEWAY_ALLOW_WILDCARD_BIND");
+        }
+        let err = ChannelsConfig::resolve(&settings, "owner");
+        assert!(
+            err.is_err(),
+            "wildcard bind without opt-in must be rejected"
+        );
+
+        // Opt-in allows it.
+        unsafe { std::env::set_var("GATEWAY_ALLOW_WILDCARD_BIND", "true") };
+        let cfg = ChannelsConfig::resolve(&settings, "owner").expect("resolve with opt-in");
+        let gw = cfg.gateway.expect("gateway");
+        assert_eq!(gw.host, "0.0.0.0");
+
+        // A specific (non-loopback) IP is always allowed, no opt-in needed.
+        unsafe {
+            std::env::remove_var("GATEWAY_ALLOW_WILDCARD_BIND");
+            std::env::set_var("GATEWAY_HOST", "100.72.16.52");
+        }
+        let cfg = ChannelsConfig::resolve(&settings, "owner").expect("resolve specific IP");
+        let gw = cfg.gateway.expect("gateway");
+        assert_eq!(gw.host, "100.72.16.52");
+
+        // SAFETY: under ENV_MUTEX
+        unsafe {
+            std::env::remove_var("GATEWAY_ENABLED");
+            std::env::remove_var("GATEWAY_HOST");
+            std::env::remove_var("GATEWAY_ALLOW_WILDCARD_BIND");
         }
     }
 
