@@ -93,6 +93,13 @@ pub struct McpClient {
     /// actually sends the request; subsequent calls return immediately.
     initialized: tokio::sync::OnceCell<InitializeResult>,
 
+    /// Process manager for stdio self-heal; None for HTTP / when not wired.
+    process_manager: Option<Arc<crate::tools::mcp::McpProcessManager>>,
+
+    /// A replacement transport installed after a successful restart of a dead
+    /// stdio child. When set, it shadows `transport`. None until first heal.
+    healed_transport: tokio::sync::RwLock<Option<Arc<dyn McpTransport>>>,
+
     /// Test-only marker recording which constructor produced this client.
     /// Used by caller-level tests to assert the factory chose the correct path.
     #[cfg(test)]
@@ -144,6 +151,8 @@ impl McpClient {
             server_config: None,
             custom_headers: HashMap::new(),
             initialized: tokio::sync::OnceCell::new(),
+            process_manager: None,
+            healed_transport: tokio::sync::RwLock::new(None),
             #[cfg(test)]
             constructor_kind: McpClientConstructor::Plain,
         }
@@ -186,6 +195,8 @@ impl McpClient {
             server_config: None,
             custom_headers: HashMap::new(),
             initialized: tokio::sync::OnceCell::new(),
+            process_manager: None,
+            healed_transport: tokio::sync::RwLock::new(None),
             #[cfg(test)]
             constructor_kind: McpClientConstructor::PlainNamed,
         }
@@ -247,6 +258,8 @@ impl McpClient {
             user_id: "<unset>".to_string(),
             custom_headers: config.headers.clone(),
             initialized: tokio::sync::OnceCell::new(),
+            process_manager: None,
+            healed_transport: tokio::sync::RwLock::new(None),
             server_config: Some(config),
             #[cfg(test)]
             constructor_kind: McpClientConstructor::FromConfig,
@@ -301,6 +314,8 @@ impl McpClient {
             server_config: Some(config),
             custom_headers,
             initialized: tokio::sync::OnceCell::new(),
+            process_manager: None,
+            healed_transport: tokio::sync::RwLock::new(None),
             #[cfg(test)]
             constructor_kind: McpClientConstructor::Authenticated,
         }
@@ -358,6 +373,8 @@ impl McpClient {
             server_config,
             custom_headers,
             initialized: tokio::sync::OnceCell::new(),
+            process_manager: None,
+            healed_transport: tokio::sync::RwLock::new(None),
             #[cfg(test)]
             constructor_kind: McpClientConstructor::WithTransport,
         }
@@ -422,6 +439,22 @@ impl McpClient {
     #[cfg(test)]
     pub(crate) fn constructor_kind(&self) -> McpClientConstructor {
         self.constructor_kind
+    }
+
+    /// The transport to use now: the healed override if present, else the original.
+    async fn current_transport(&self) -> Arc<dyn McpTransport> {
+        self.healed_transport
+            .read()
+            .await
+            .clone()
+            .unwrap_or_else(|| Arc::clone(&self.transport))
+    }
+
+    /// Wire the process manager so a dead stdio child auto-restarts on send. Only
+    /// meaningful for stdio clients (HTTP transports never report a dead child).
+    pub fn with_process_manager(mut self, pm: Arc<crate::tools::mcp::McpProcessManager>) -> Self {
+        self.process_manager = Some(pm);
+        self
     }
 
     /// Get the next request ID.
@@ -583,10 +616,39 @@ impl McpClient {
     /// Send a request to the MCP server with auth and session headers.
     /// Automatically attempts token refresh on 401 errors (HTTP transports only).
     async fn send_request(&self, request: McpRequest) -> Result<McpResponse, ToolError> {
-        // For non-HTTP transports, just send directly without retry logic
+        // For non-HTTP (stdio/unix) transports: send directly, but self-heal
+        // once if the child process has died out from under us.
         if !self.transport.supports_http_features() {
             let headers = self.build_request_headers().await?;
-            return self.transport.send(&request, &headers).await;
+            let transport = self.current_transport().await;
+            match transport.send(&request, &headers).await {
+                Ok(resp) => return Ok(resp),
+                Err(e) => {
+                    // Only restart when the child is actually dead — never kill a live
+                    // but slow server (that would risk double-executing the call).
+                    let Some(pm) = self.process_manager.clone() else {
+                        return Err(e);
+                    };
+                    if transport.is_child_alive().await {
+                        return Err(e);
+                    }
+                    tracing::warn!(server = %self.server_name, "stdio MCP child dead; attempting restart");
+                    match pm
+                        .try_restart(&self.user_id, self.server_name.as_str())
+                        .await
+                    {
+                        Ok(new_transport) => {
+                            let new_transport: Arc<dyn McpTransport> = new_transport;
+                            *self.healed_transport.write().await = Some(Arc::clone(&new_transport));
+                            return new_transport.send(&request, &headers).await;
+                        }
+                        Err(restart_err) => {
+                            tracing::warn!(server = %self.server_name, "MCP restart failed: {restart_err}");
+                            return Err(e);
+                        }
+                    }
+                }
+            }
         }
 
         // HTTP transport: try up to 2 times (first attempt, then retry after token refresh
@@ -850,6 +912,8 @@ impl Clone for McpClient {
             server_config: self.server_config.clone(),
             custom_headers: self.custom_headers.clone(),
             initialized: tokio::sync::OnceCell::new(),
+            process_manager: self.process_manager.clone(),
+            healed_transport: tokio::sync::RwLock::new(None),
             #[cfg(test)]
             constructor_kind: self.constructor_kind,
         }
@@ -1369,6 +1433,52 @@ mod tests {
         fn supports_http_features(&self) -> bool {
             self.supports_http
         }
+    }
+
+    #[tokio::test]
+    async fn http_transport_reports_child_alive_by_default() {
+        // HttpMcpTransport has no child process, so the trait default
+        // `is_child_alive()` must report true — the self-heal path must never
+        // trigger a restart for an HTTP client.
+        let transport = HttpMcpTransport::new("http://localhost:9999".to_string(), "http-test");
+        assert!(
+            transport.is_child_alive().await,
+            "HTTP transport (no child) must report alive via the trait default"
+        );
+    }
+
+    #[tokio::test]
+    async fn current_transport_returns_original_then_healed() {
+        // Before any heal, current_transport() returns the original transport.
+        let original = Arc::new(MockTransport::new(false, vec![]));
+        let client = McpClient::new_with_transport(
+            "heal-test",
+            original.clone() as Arc<dyn McpTransport>,
+            None,
+            None,
+            "default",
+            None,
+        );
+
+        let current = client.current_transport().await;
+        assert!(
+            Arc::ptr_eq(&current, &(original.clone() as Arc<dyn McpTransport>)),
+            "with no heal installed, current_transport must be the original transport"
+        );
+
+        // After installing a healed override, current_transport() returns it.
+        let healed = Arc::new(MockTransport::new(false, vec![])) as Arc<dyn McpTransport>;
+        *client.healed_transport.write().await = Some(Arc::clone(&healed));
+
+        let current = client.current_transport().await;
+        assert!(
+            Arc::ptr_eq(&current, &healed),
+            "after a heal, current_transport must return the healed override"
+        );
+        assert!(
+            !Arc::ptr_eq(&current, &(original as Arc<dyn McpTransport>)),
+            "after a heal, current_transport must no longer return the original"
+        );
     }
 
     #[tokio::test]

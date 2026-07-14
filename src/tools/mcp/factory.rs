@@ -85,7 +85,8 @@ pub async fn create_client_from_config(
                 secrets,
                 user_id,
                 Some(server),
-            ))
+            )
+            .with_process_manager(Arc::clone(process_manager)))
         }
         #[cfg(unix)]
         EffectiveTransport::Unix { socket_path } => {

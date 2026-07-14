@@ -37,6 +37,12 @@ pub trait McpTransport: Send + Sync {
     fn supports_http_features(&self) -> bool {
         false
     }
+
+    /// Whether the underlying process (if any) is still alive. Transports with no
+    /// child process (HTTP) return true; the stdio transport overrides this.
+    async fn is_child_alive(&self) -> bool {
+        true
+    }
 }
 
 /// Serialize an [`McpRequest`] as a single JSON line and write it to `writer`.

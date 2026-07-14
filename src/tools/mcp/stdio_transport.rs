@@ -165,6 +165,12 @@ impl McpTransport for StdioMcpTransport {
     fn supports_http_features(&self) -> bool {
         false
     }
+
+    async fn is_child_alive(&self) -> bool {
+        let mut child = self.child.lock().await;
+        // try_wait() -> Ok(None) means still running; Ok(Some(_)) exited; Err -> assume dead.
+        matches!(child.try_wait(), Ok(None))
+    }
 }
 
 #[cfg(test)]
@@ -216,6 +222,45 @@ mod tests {
         .expect("spawn cat")
         .with_timeout(std::time::Duration::from_secs(7));
         assert_eq!(t.timeout, std::time::Duration::from_secs(7));
+    }
+
+    #[tokio::test]
+    async fn is_child_alive_reports_true_for_running_and_false_after_exit() {
+        let env: HashMap<String, String> = HashMap::new();
+
+        // `cat` with piped (but never-closed) stdin blocks reading, so the
+        // child stays alive: is_child_alive() must report true.
+        let live = StdioMcpTransport::spawn("live", "cat", std::iter::empty::<&str>(), &env)
+            .await
+            .expect("cat should be available");
+        assert!(
+            live.is_child_alive().await,
+            "a freshly spawned, blocked `cat` child must report alive"
+        );
+        live.shutdown().await.expect("shutdown should succeed");
+
+        // A command that exits immediately: after it terminates,
+        // is_child_alive() must flip to false. `sh -c "exit 0"` is portable.
+        let short = StdioMcpTransport::spawn("short-lived", "sh", ["-c", "exit 0"], &env)
+            .await
+            .expect("sh should be available");
+
+        // Poll for the child to exit (spawn returns before the process has
+        // necessarily reached its exit). Bounded so a stuck process fails the
+        // test rather than hanging forever.
+        let mut dead = false;
+        for _ in 0..50 {
+            if !short.is_child_alive().await {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            dead,
+            "a child running `sh -c 'exit 0'` must report not-alive after exiting"
+        );
+        short.shutdown().await.expect("shutdown should succeed");
     }
 
     #[tokio::test]
