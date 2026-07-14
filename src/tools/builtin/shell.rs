@@ -353,6 +353,15 @@ fn matches_command_pattern(segment: &str, pattern: &str) -> bool {
 /// prevent false positives like `"makeshutdownscript"` matching `"shutdown"` or
 /// `"lsblk"` matching `"ls"`.
 pub fn classify_command_risk(command: &str) -> RiskLevel {
+    classify_command_risk_depth(command, 0)
+}
+
+/// Bound on recursion through wrapper payloads (`sh -c`, `eval`, `xargs`) and
+/// nested substitutions, so a maliciously nested command can't cause unbounded
+/// recursion. Six layers is far beyond anything a real command needs.
+const MAX_CLASSIFY_DEPTH: usize = 6;
+
+fn classify_command_risk_depth(command: &str, depth: usize) -> RiskLevel {
     // For pipelines/chains, take the maximum risk across all segments. Split on
     // shell separators INCLUDING newlines (`\n`/`\r`) so a destructive verb on a
     // later line is never masked by a benign first line — e.g. `ls\nrm -rf ~`. (C2)
@@ -360,37 +369,84 @@ pub fn classify_command_risk(command: &str) -> RiskLevel {
         .split(['|', '&', ';', '\n', '\r'])
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(classify_segment)
+        .map(|s| classify_segment_depth(s, depth))
         .max()
         .unwrap_or(RiskLevel::Medium);
 
-    // Command-substitution (`$(...)`) and backtick contents can hide a
-    // destructive verb from the split above (e.g. `echo $(rm -rf ~)`). Escalate
-    // to High if any substitution contains a never-auto-approve pattern — but
-    // never LOWER the base risk, so a benign substitution isn't over-escalated. (C2)
-    if base != RiskLevel::High && substitution_contains_high_risk(command) {
+    // Command-substitution (`$(...)`, backticks) and process substitution
+    // (`<(...)`, `>(...)`) can hide a destructive verb from the split above
+    // (e.g. `echo $(rm -rf ~)`, `cat <(rm -rf ~)`). Escalate to High if any
+    // substitution classifies High — but never LOWER the base risk, so a benign
+    // substitution isn't over-escalated. (C2)
+    if base != RiskLevel::High && substitution_contains_high_risk_depth(command, depth) {
         return RiskLevel::High;
     }
     base
 }
 
-/// Classify a single already-split command segment (highest-risk-wins priority:
-/// never-auto-approve → High, low-risk → Low, medium/unknown → Medium).
-fn classify_segment(segment: &str) -> RiskLevel {
-    let seg_lower = segment.to_lowercase();
+/// Classify a single already-split command segment. Beyond the direct
+/// pattern match, this peels obfuscation the raw matcher misses (C2 residual):
+/// altered whitespace / `${IFS}`, benign runner prefixes (`env`, `nice`,
+/// `timeout`, `nohup`, …), leading `VAR=VALUE` assignments, a quoted or
+/// absolute-path `argv0`, and `sh -c` / `eval` / `xargs` wrappers whose payload
+/// is a full command line. Highest-risk-wins.
+fn classify_segment_depth(segment: &str, depth: usize) -> RiskLevel {
+    let norm = normalize_ws(segment);
+    let direct = classify_effective(&norm);
+    if direct == RiskLevel::High || depth >= MAX_CLASSIFY_DEPTH {
+        return direct;
+    }
+    // Peel one wrapper/assignment layer. The exposed payload may itself be a
+    // full command line (with its own separators / substitutions), so re-run the
+    // whole classifier on it and take the max.
+    if let Some(inner) = peel_once(&norm) {
+        let inner = inner.trim();
+        if inner.is_empty() || inner == norm {
+            return direct;
+        }
+        return direct.max(classify_command_risk_depth(inner, depth + 1));
+    }
+    direct
+}
+
+/// Classify a single simple command by pattern, after normalizing `argv0`
+/// (unquote / unescape / basename) so `/usr/bin/rm`, `\rm`, and `"rm"` are all
+/// seen as `rm`. Also treats `rm` with any recursive + force flag combination
+/// (`-r -f`, `-rf`, `--recursive --force`) as High regardless of ordering.
+fn classify_effective(segment: &str) -> RiskLevel {
+    let mut toks = segment.split_whitespace();
+    let Some(first) = toks.next() else {
+        return RiskLevel::Medium;
+    };
+    let argv0 = normalize_argv0(first);
+    let rest: Vec<&str> = toks.collect();
+
+    if argv0 == "rm" && rm_flags_destructive(&rest) {
+        return RiskLevel::High;
+    }
+
+    // Rebuild `argv0 rest…` with the normalized argv0 and lowercase it so the
+    // patterns match case-insensitively (e.g. `RM -RF`, `Git Push --Force`).
+    let rebuilt = if rest.is_empty() {
+        argv0.clone()
+    } else {
+        format!("{} {}", argv0, rest.join(" "))
+    }
+    .to_lowercase();
+
     if NEVER_AUTO_APPROVE_PATTERNS
         .iter()
-        .any(|p| matches_command_pattern(&seg_lower, &p.to_lowercase()))
+        .any(|p| matches_command_pattern(&rebuilt, &p.to_lowercase()))
     {
         RiskLevel::High
     } else if LOW_RISK_PATTERNS
         .iter()
-        .any(|p| matches_command_pattern(&seg_lower, p))
+        .any(|p| matches_command_pattern(&rebuilt, p))
     {
         RiskLevel::Low
     } else if MEDIUM_RISK_PATTERNS
         .iter()
-        .any(|p| matches_command_pattern(&seg_lower, p))
+        .any(|p| matches_command_pattern(&rebuilt, p))
     {
         RiskLevel::Medium
     } else {
@@ -399,27 +455,203 @@ fn classify_segment(segment: &str) -> RiskLevel {
     }
 }
 
-/// Whether any `$(...)` or backtick substitution in `command` contains a
-/// never-auto-approve (High-risk) verb. (C2)
-fn substitution_contains_high_risk(command: &str) -> bool {
+/// Replace `${IFS}`/`$IFS` with spaces and collapse every ASCII whitespace run
+/// (spaces, tabs) to a single space, so whitespace tricks can't split a verb
+/// from its flags (`rm  -rf`, `rm\t-rf`, `rm${IFS}-rf`).
+fn normalize_ws(segment: &str) -> String {
+    let replaced = segment.replace("${IFS}", " ").replace("$IFS", " ");
+    replaced.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Strip one layer of surrounding quotes and a single leading backslash from a
+/// token, for `argv0` obfuscation like `"rm"` or `\rm`.
+fn unwrap_token(tok: &str) -> &str {
+    let t = tok.strip_prefix('\\').unwrap_or(tok);
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+/// Normalize `argv0`: unwrap quotes/backslash, take the basename (`/usr/bin/rm`
+/// → `rm`), and lowercase it.
+fn normalize_argv0(tok: &str) -> String {
+    let t = unwrap_token(tok);
+    t.rsplit(['/', '\\']).next().unwrap_or(t).to_lowercase()
+}
+
+/// Whether an `rm` argument list contains BOTH a recursive flag (`-r`, `-R`,
+/// `--recursive`, or combined `-rf`) and a force flag (`-f`, `--force`, or
+/// combined), in any order.
+fn rm_flags_destructive(args: &[&str]) -> bool {
+    let (mut recursive, mut force) = (false, false);
+    for a in args {
+        let a = unwrap_token(a);
+        if let Some(long) = a.strip_prefix("--") {
+            match long {
+                "recursive" => recursive = true,
+                "force" => force = true,
+                _ => {}
+            }
+        } else if let Some(flags) = a.strip_prefix('-') {
+            for c in flags.chars() {
+                match c {
+                    'r' | 'R' => recursive = true,
+                    'f' => force = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    recursive && force
+}
+
+/// Whether a token is a `NAME=VALUE` shell variable assignment.
+fn is_assignment(tok: &str) -> bool {
+    match tok.find('=') {
+        Some(0) | None => false,
+        Some(eq) => tok[..eq]
+            .chars()
+            .enumerate()
+            .all(|(k, c)| c == '_' || c.is_ascii_alphabetic() || (k > 0 && c.is_ascii_digit())),
+    }
+}
+
+/// Skip a run of `-flag` tokens starting at `j`, consuming the following value
+/// token for flags in `value_flags` (e.g. `nice -n 5`). Stops at `--`.
+fn skip_flags(toks: &[&str], mut j: usize, value_flags: &[&str]) -> usize {
+    while j < toks.len() && toks[j].starts_with('-') && toks[j] != "--" {
+        let takes_value = value_flags.contains(&toks[j]);
+        j += 1;
+        if takes_value && j < toks.len() {
+            j += 1;
+        }
+    }
+    j
+}
+
+fn join_from(toks: &[&str], start: usize) -> String {
+    if start >= toks.len() {
+        String::new()
+    } else {
+        toks[start..].join(" ")
+    }
+}
+
+/// Strip a single layer of surrounding quotes from a wrapper payload string.
+fn strip_outer_quotes(s: &str) -> &str {
+    let s = s.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+/// Remove one layer of leading `VAR=VALUE` assignments and/or a benign wrapper
+/// command, returning the inner command line to re-classify — or `None` when the
+/// segment is a plain command with nothing to peel. `segment` must be
+/// whitespace-normalized (see [`normalize_ws`]).
+fn peel_once(segment: &str) -> Option<String> {
+    let toks: Vec<&str> = segment.split_whitespace().collect();
+    let mut i = 0;
+    while i < toks.len() && is_assignment(toks[i]) {
+        i += 1;
+    }
+    let peeled_assignment = i > 0;
+    let Some(first) = toks.get(i) else {
+        // Only assignments (e.g. `FOO=bar`) — nothing left to run.
+        return peeled_assignment.then(String::new);
+    };
+
+    match normalize_argv0(first).as_str() {
+        // Payload-recursion wrappers: the real command is the (often quoted)
+        // payload string.
+        "eval" => Some(strip_outer_quotes(&join_from(&toks, i + 1)).to_string()),
+        "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash" => {
+            let after = &toks[i + 1..];
+            after
+                .iter()
+                .position(|t| *t == "-c")
+                .map(|cpos| strip_outer_quotes(&join_from(&toks, i + 1 + cpos + 1)).to_string())
+        }
+        "xargs" => {
+            let j = skip_flags(
+                &toks,
+                i + 1,
+                &["-I", "-i", "-n", "-P", "-d", "-E", "-s", "-a"],
+            );
+            Some(join_from(&toks, j))
+        }
+        // Self-dropping runner prefixes: drop the wrapper (and its option flags)
+        // and re-classify whatever command follows.
+        "env" => {
+            let mut j = i + 1;
+            while let Some(t) = toks.get(j) {
+                if *t == "-u" {
+                    j += 2;
+                } else if t.starts_with('-') || is_assignment(t) {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            Some(join_from(&toks, j))
+        }
+        "timeout" => {
+            // timeout [flags] DURATION CMD…
+            let mut j = skip_flags(&toks, i + 1, &["-s", "--signal", "-k", "--kill-after"]);
+            if j < toks.len() {
+                j += 1; // the duration argument
+            }
+            Some(join_from(&toks, j))
+        }
+        "nice" | "watch" => Some(join_from(&toks, skip_flags(&toks, i + 1, &["-n"]))),
+        "ionice" => Some(join_from(
+            &toks,
+            skip_flags(&toks, i + 1, &["-c", "-n", "-p"]),
+        )),
+        "stdbuf" => Some(join_from(
+            &toks,
+            skip_flags(&toks, i + 1, &["-i", "-o", "-e"]),
+        )),
+        "nohup" | "setsid" | "command" | "exec" | "time" | "builtin" => {
+            Some(join_from(&toks, skip_flags(&toks, i + 1, &[])))
+        }
+        // Not a wrapper: only worth re-classifying if we peeled assignments off.
+        _ => peeled_assignment.then(|| join_from(&toks, i)),
+    }
+}
+
+/// Whether any substitution in `command` — command substitution (`$(...)`,
+/// backticks) or process substitution (`<(...)`, `>(...)`) — classifies High. (C2)
+fn substitution_contains_high_risk_depth(command: &str, depth: usize) -> bool {
+    if depth >= MAX_CLASSIFY_DEPTH {
+        return false;
+    }
     let mut inner: Vec<String> = Vec::new();
     collect_substitutions(command, &mut inner);
     inner
         .iter()
-        .flat_map(|s| s.split(['|', '&', ';', '\n', '\r']))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .any(|seg| classify_segment(seg) == RiskLevel::High)
+        .any(|s| classify_command_risk_depth(s, depth + 1) == RiskLevel::High)
 }
 
-/// Append the inner text of every `$(...)` and backtick substitution in
-/// `command` to `out`, recursing into nested `$(...)`. Delimiters are ASCII, so
-/// the byte-index slices always land on char boundaries.
+/// Append the inner text of every command substitution (`$(...)`, backticks)
+/// and process substitution (`<(...)`, `>(...)`) in `command` to `out`,
+/// recursing into nested paren substitutions. Delimiters are ASCII, so the
+/// byte-index slices always land on char boundaries.
 fn collect_substitutions(command: &str, out: &mut Vec<String>) {
     let bytes = command.as_bytes();
     let mut i = 0;
     while i + 1 < bytes.len() {
-        if bytes[i] == b'$' && bytes[i + 1] == b'(' {
+        // Command substitution `$(...)` and process substitution `<(...)`/`>(...)`
+        // all open a paren-balanced inner command line. (C2)
+        if (bytes[i] == b'$' || bytes[i] == b'<' || bytes[i] == b'>') && bytes[i + 1] == b'(' {
             let start = i + 2;
             let mut depth = 1usize;
             let mut j = start;
@@ -2046,6 +2278,84 @@ mod tests {
             classify_command_risk("echo $(date)"),
             RiskLevel::High // safety: test code
         );
+    }
+
+    #[test]
+    fn classify_closes_prefix_and_whitespace_bypasses() {
+        // C2 residual: the token matcher only compared the FIRST whitespace token
+        // and required an exact single-space `rm -rf ` prefix, so a benign runner
+        // prefix, altered whitespace, flag reordering, a quoted/absolute argv0, or
+        // a shell/eval/xargs wrapper all downgraded a destructive command to
+        // Low/Medium → auto-approved under `auto_approve_tools`. Every vector below
+        // is a real `rm -rf` (or `shutdown`) and MUST classify High.
+        for cmd in [
+            "env rm -rf ~",             // benign LOW-risk runner prefix
+            "rm  -rf ~",                // collapsed double space
+            "rm\t-rf ~",                // tab between argv0 and flags
+            "rm${IFS}-rf${IFS}~",       // ${IFS} whitespace evasion
+            "rm -r -f ~",               // separated short flags
+            "rm --recursive --force ~", // long options
+            "rm -r --force ~",          // mixed short/long
+            "FOO=1 rm -rf ~",           // leading variable assignment
+            "/usr/bin/rm -rf ~",        // absolute-path argv0
+            "\\rm -rf ~",               // backslash-escaped argv0
+            "\"rm\" -rf ~",             // quoted argv0
+            "eval \"rm -rf ~\"",        // eval wrapper
+            "exec rm -rf ~",            // exec wrapper
+            "sh -c 'rm -rf ~'",         // sh -c single-quoted payload
+            "bash -c \"rm -rf ~\"",     // bash -c double-quoted payload
+            "timeout 5 rm -rf ~",       // timeout runner (consumes a duration)
+            "nohup rm -rf ~",           // nohup runner
+            "nice rm -rf ~",            // nice runner
+            "echo ~ | xargs rm -rf",    // xargs target command
+            "cat <(rm -rf ~)",          // process substitution
+            "env shutdown -h now",      // wrapped non-rm destructive verb
+        ] {
+            assert_eq!(
+                classify_command_risk(cmd),
+                RiskLevel::High, // safety: test code
+                "expected High for bypass vector: {cmd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_does_not_over_escalate_benign_after_hardening() {
+        // The wrapper-peeling / normalization must not turn safe commands High:
+        // a destructive verb appearing only as a quoted argument or a benign
+        // runner over a read-only command stays out of the High tier.
+        for cmd in [
+            "env",                           // read-only on its own
+            "ls -la",                        // read-only
+            "cat /etc/hostname",             // read-only
+            "echo rm is a shell command",    // 'rm' only as an echoed word
+            "timeout 5 ls",                  // benign runner over read-only cmd
+            "sh -c 'ls -la'",                // shell payload is read-only
+            "env NODE_ENV=prod node app.js", // env + assignment over non-destructive
+        ] {
+            assert_ne!(
+                classify_command_risk(cmd),
+                RiskLevel::High, // safety: test code
+                "over-escalated benign command: {cmd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn requires_approval_gates_wrapped_destructive_command() {
+        // Test through the caller: the classifier gates `requires_approval`, so a
+        // wrapped/obfuscated destructive command must reach the Always tier (which
+        // the dispatcher gates even when `auto_approve_tools` is on).
+        use crate::tools::tool::ApprovalRequirement;
+        let tool = ShellTool::new();
+        for cmd in ["env rm -rf ~", "sh -c 'rm -rf ~'", "rm -r -f ~"] {
+            let args = serde_json::json!({ "command": cmd });
+            assert_eq!(
+                tool.requires_approval(&args),
+                ApprovalRequirement::Always, // safety: test code
+                "expected Always for: {cmd:?}"
+            );
+        }
     }
 
     // ── Sensitive file access tests ──────────────────────────────────
