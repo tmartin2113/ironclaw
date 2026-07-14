@@ -948,7 +948,7 @@ impl<'a> LoopDelegate for ChatDelegate<'a> {
             let mut redacted_args: Vec<serde_json::Value> = Vec::with_capacity(tool_calls.len());
             for tc in &tool_calls {
                 let safe = if let Some(tool) = self.agent.tools().get(&tc.name).await {
-                    redact_params(&tc.arguments, tool.sensitive_params())
+                    tool.redact_display_params(&tc.arguments)
                 } else {
                     tc.arguments.clone()
                 };
@@ -1001,8 +1001,13 @@ impl<'a> LoopDelegate for ChatDelegate<'a> {
                 .map(|t| t.sensitive_params())
                 .unwrap_or(&[]);
 
-            // Hook: BeforeToolCall
-            let hook_params = redact_params(&tc.arguments, sensitive);
+            // Hook: BeforeToolCall — redact via the tool's display redaction so
+            // shell inline secrets are masked too; fall back to key-name
+            // redaction when the tool isn't found.
+            let hook_params = match tool_opt.as_ref() {
+                Some(t) => t.redact_display_params(&tc.arguments),
+                None => redact_params(&tc.arguments, sensitive),
+            };
             let event = crate::hooks::HookEvent::ToolCall {
                 tool_name: tc.name.clone(),
                 parameters: hook_params,
@@ -1437,7 +1442,7 @@ impl<'a> LoopDelegate for ChatDelegate<'a> {
                 .await;
             }
 
-            let display_params = redact_params(&tc.arguments, tool.sensitive_params());
+            let display_params = tool.redact_display_params(&tc.arguments);
             let pending = PendingApproval {
                 request_id: Uuid::new_v4(),
                 tool_name: tc.name.clone(),

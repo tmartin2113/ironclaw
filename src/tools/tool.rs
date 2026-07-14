@@ -474,6 +474,16 @@ pub trait Tool: Send + Sync {
         &[]
     }
 
+    /// Redact this tool's parameters for the observability/audit/SSE/approval
+    /// display paths. The default applies key-name redaction via
+    /// [`sensitive_params`](Self::sensitive_params). Tools that carry secrets
+    /// *inside* a value — e.g. the shell tool's `command` string with inline
+    /// `AWS_SECRET=… cmd` env assignments — override this to scrub the value
+    /// too, since key-name redaction alone can't reach them. (MED)
+    fn redact_display_params(&self, params: &serde_json::Value) -> serde_json::Value {
+        redact_params(params, self.sensitive_params())
+    }
+
     /// Per-invocation rate limit for this tool.
     ///
     /// Return `Some(config)` to throttle how often this tool can be called per user.

@@ -22,9 +22,9 @@ use uuid::Uuid;
 
 use crate::context::{ActionRecord, JobContext};
 use crate::db::Database;
+use crate::tools::prepare_tool_params;
 use crate::tools::registry::ToolRegistry;
 use crate::tools::tool::{ToolError, ToolOutput};
-use crate::tools::{prepare_tool_params, redact_params};
 use ironclaw_safety::SafetyLayer;
 
 /// Identifies where a tool dispatch originated.
@@ -170,7 +170,7 @@ impl ToolDispatcher {
         // 3. Redact sensitive params for log + audit. Sensitive values are
         //    still passed to the tool itself (via normalized_params), but
         //    never appear in the audit row or the dispatch log.
-        let safe_params = redact_params(&normalized_params, tool.sensitive_params());
+        let safe_params = tool.redact_display_params(&normalized_params);
 
         // 4. Create a fresh system job for audit trail. Each dispatch
         //    becomes its own group of actions — sequence_num starts at 0

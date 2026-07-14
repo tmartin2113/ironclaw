@@ -783,6 +783,16 @@ pub fn detect_command_injection(cmd: &str) -> Option<&'static str> {
         return Some("string reversal piped to shell");
     }
 
+    // Cloud instance-metadata (IMDS) endpoints. The `http`/`skill_tools` tools
+    // already block these via `validate_url`; a shell command (curl/wget/nc/etc.)
+    // could otherwise reach the link-local metadata service to exfiltrate cloud
+    // credentials (169.254.169.254 for AWS/GCP/Azure IMDS, `[fd00:ec2::254]` for
+    // the IPv6 IMDS endpoint). A bare substring match is sufficient — these
+    // addresses have no legitimate use from an agent shell.
+    if lower.contains("169.254.169.254") || lower.contains("[fd00:ec2::254]") {
+        return Some("cloud metadata endpoint access");
+    }
+
     None
 }
 
@@ -843,6 +853,113 @@ fn has_command_token(lower: &str, token: &str) -> bool {
         }
     }
     false
+}
+
+/// Mask the VALUE of inline environment-assignment tokens (`NAME=VALUE`) that
+/// appear in command position — i.e. leading tokens of the whole command or of
+/// any segment following a `;`, `&&`, `||`, `|`, `&`, or newline separator,
+/// before the actual command word. `NAME=` is kept visible and the value is
+/// replaced with `[REDACTED]`, preserving audit value while masking secrets
+/// that would otherwise be broadcast verbatim to ActionRecord / SSE / the
+/// approval UI.
+///
+/// Only bare shell assignments where NAME is a valid shell identifier are
+/// masked. `--flag=value`, `-o=x`, and any `NAME=VALUE` occurring *after* the
+/// command word (an argument, not an env assignment) are left untouched.
+///
+/// This is a pure, side-effect-free string transform. It is UTF-8 safe: all
+/// scanning is done over `char_indices()` / char-aware token boundaries, never
+/// raw byte slicing of arbitrary user text (separators and `=` are ASCII, so
+/// the byte indices used land on char boundaries).
+pub(crate) fn scrub_inline_secrets(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    for (segment, separator) in split_preserving_separators(command) {
+        out.push_str(&scrub_segment_assignments(segment));
+        out.push_str(separator);
+    }
+    out
+}
+
+/// Split a command into `(segment, separator)` pairs, preserving the exact
+/// separator text (including any surrounding characters that make it up) so the
+/// original string can be reconstructed by concatenation. Separators recognized:
+/// `&&`, `||`, `|`, `;`, `&`, and `\n` / `\r`. The final pair has an empty
+/// separator.
+///
+/// All separator characters are ASCII, so byte indices land on char boundaries.
+fn split_preserving_separators(command: &str) -> Vec<(&str, &str)> {
+    let bytes = command.as_bytes();
+    let len = bytes.len();
+    let mut pairs = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < len {
+        let b = bytes[i];
+        let is_double = (b == b'&' || b == b'|') && i + 1 < len && bytes[i + 1] == b;
+        if is_double {
+            pairs.push((&command[start..i], &command[i..i + 2]));
+            i += 2;
+            start = i;
+        } else if b == b'|' || b == b';' || b == b'&' || b == b'\n' || b == b'\r' {
+            pairs.push((&command[start..i], &command[i..i + 1]));
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    pairs.push((&command[start..], ""));
+    pairs
+}
+
+/// Within a single command segment, mask the values of leading `NAME=VALUE`
+/// environment assignments, stopping at the first token that is not an
+/// assignment (the command word). Leading/inner whitespace is preserved exactly.
+fn scrub_segment_assignments(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    let mut rest = segment;
+
+    loop {
+        // Preserve leading whitespace before the next token.
+        let trimmed = rest.trim_start();
+        let ws_len = rest.len() - trimmed.len();
+        out.push_str(&rest[..ws_len]);
+
+        if trimmed.is_empty() {
+            break;
+        }
+
+        // Extract the next whitespace-delimited token.
+        let tok_end = trimmed
+            .char_indices()
+            .find(|(_, c)| c.is_whitespace())
+            .map(|(idx, _)| idx)
+            .unwrap_or(trimmed.len());
+        let token = &trimmed[..tok_end];
+
+        if is_assignment(token) {
+            // Mask the value, keep `NAME=` visible. `=` is ASCII so the byte
+            // index from `find` is a valid char boundary.
+            if let Some(eq) = token.find('=') {
+                out.push_str(&token[..=eq]);
+                out.push_str("[REDACTED]");
+            } else {
+                // Unreachable: is_assignment implies a `=` past index 0.
+                out.push_str(token);
+            }
+            rest = &trimmed[tok_end..];
+            // Continue: multiple leading assignments (`FOO=1 BAR=2 cmd`).
+            continue;
+        }
+
+        // First non-assignment token is the command word; emit the remainder
+        // verbatim and stop — anything after this is arguments, not env
+        // assignments.
+        out.push_str(trimmed);
+        break;
+    }
+
+    out
 }
 
 /// Shell command execution tool.
@@ -1474,6 +1591,26 @@ impl Tool for ShellTool {
 
     fn rate_limit_config(&self) -> Option<crate::tools::tool::ToolRateLimitConfig> {
         Some(crate::tools::tool::ToolRateLimitConfig::new(30, 300))
+    }
+
+    /// Beyond key-name redaction, mask the VALUES of inline `NAME=VALUE` env
+    /// assignments in the `command` string (e.g. `AWS_SECRET=xyz aws …`) before
+    /// it reaches ActionRecord / SSE / the approval UI, keeping the command
+    /// structure visible for audit. (MED)
+    fn redact_display_params(&self, params: &serde_json::Value) -> serde_json::Value {
+        let mut p = crate::tools::redact_params(params, self.sensitive_params());
+        // Compute the scrubbed value first so the immutable borrow of `p` ends
+        // before the mutable `as_object_mut`.
+        let scrubbed = p
+            .get("command")
+            .and_then(|c| c.as_str())
+            .map(scrub_inline_secrets);
+        if let Some(s) = scrubbed
+            && let Some(obj) = p.as_object_mut()
+        {
+            obj.insert("command".to_string(), serde_json::Value::String(s));
+        }
+        p
     }
 }
 
@@ -2225,6 +2362,129 @@ mod tests {
         assert!(detect_command_injection("grep -r 'pattern' src/").is_none());
         assert!(detect_command_injection("python3 -c \"print('hello')\"").is_none());
         assert!(detect_command_injection("docker ps --format '{{.Names}}'").is_none());
+    }
+
+    #[test]
+    fn test_injection_blocks_cloud_metadata_endpoint() {
+        // L1 residual: a shell command reaching the cloud instance-metadata
+        // (IMDS) endpoint must be blocked. `http`/`skill_tools` block these via
+        // validate_url; the shell guard is the parity fix.
+        assert!(
+            detect_command_injection(
+                "curl http://169.254.169.254/latest/meta-data/iam/security-credentials/"
+            )
+            .is_some()
+        );
+        assert!(
+            detect_command_injection("wget -qO- http://169.254.169.254/latest/api/token").is_some()
+        );
+        // IPv6 IMDS endpoint.
+        assert!(
+            detect_command_injection("curl -g 'http://[fd00:ec2::254]/latest/meta-data/'")
+                .is_some()
+        );
+        // A normal HTTPS fetch is unaffected.
+        assert!(detect_command_injection("curl https://example.com/api").is_none());
+        assert!(detect_command_injection("curl -sSL https://api.github.com").is_none());
+    }
+
+    #[test]
+    fn scrub_masks_leading_env_assignment_value() {
+        // AWS_SECRET=xyz aws s3 ls → AWS_SECRET=[REDACTED] aws s3 ls
+        assert_eq!(
+            scrub_inline_secrets("AWS_SECRET=xyz aws s3 ls"),
+            "AWS_SECRET=[REDACTED] aws s3 ls"
+        );
+        assert_eq!(
+            scrub_inline_secrets("AWS_SECRET_ACCESS_KEY=abc123 aws s3 ls"),
+            "AWS_SECRET_ACCESS_KEY=[REDACTED] aws s3 ls"
+        );
+    }
+
+    #[test]
+    fn scrub_masks_multiple_leading_assignments() {
+        // FOO=1 BAR=2 cmd → both masked, command word and args preserved.
+        assert_eq!(
+            scrub_inline_secrets("FOO=1 BAR=2 cmd"),
+            "FOO=[REDACTED] BAR=[REDACTED] cmd"
+        );
+        assert_eq!(
+            scrub_inline_secrets("TOKEN=abc DEBUG=1 deploy --env prod"),
+            "TOKEN=[REDACTED] DEBUG=[REDACTED] deploy --env prod"
+        );
+    }
+
+    #[test]
+    fn scrub_leaves_flag_values_untouched() {
+        // --data=secret and -o=x are option syntax, NOT env assignments.
+        assert_eq!(
+            scrub_inline_secrets("curl --data=secret url"),
+            "curl --data=secret url"
+        );
+        assert_eq!(scrub_inline_secrets("cmd -o=x"), "cmd -o=x");
+        assert_eq!(
+            scrub_inline_secrets("tar -cf=out.tar dir"),
+            "tar -cf=out.tar dir"
+        );
+    }
+
+    #[test]
+    fn scrub_leaves_non_assignment_commands_untouched() {
+        // rm -rf ~ has no NAME=VALUE in assignment position → unchanged.
+        assert_eq!(scrub_inline_secrets("rm -rf ~"), "rm -rf ~");
+        assert_eq!(
+            scrub_inline_secrets("git commit -m 'msg'"),
+            "git commit -m 'msg'"
+        );
+        assert_eq!(scrub_inline_secrets("ls -la /tmp"), "ls -la /tmp");
+    }
+
+    #[test]
+    fn scrub_masks_assignment_after_separator() {
+        // echo hi; TOKEN=abc deploy → the post-`;` assignment masked, echo untouched.
+        assert_eq!(
+            scrub_inline_secrets("echo hi; TOKEN=abc deploy"),
+            "echo hi; TOKEN=[REDACTED] deploy"
+        );
+        assert_eq!(
+            scrub_inline_secrets("ls && SECRET=zzz run"),
+            "ls && SECRET=[REDACTED] run"
+        );
+        assert_eq!(
+            scrub_inline_secrets("build || KEY=v fallback"),
+            "build || KEY=[REDACTED] fallback"
+        );
+        assert_eq!(
+            scrub_inline_secrets("gen | TOKEN=x consume"),
+            "gen | TOKEN=[REDACTED] consume"
+        );
+        assert_eq!(
+            scrub_inline_secrets("first\nAPI_KEY=secret second"),
+            "first\nAPI_KEY=[REDACTED] second"
+        );
+    }
+
+    #[test]
+    fn scrub_does_not_touch_assignment_in_argument_position() {
+        // A NAME=VALUE that is an ARGUMENT (after the command word) is not an env
+        // assignment and must be left intact for audit fidelity.
+        assert_eq!(scrub_inline_secrets("echo FOO=bar"), "echo FOO=bar");
+        assert_eq!(
+            scrub_inline_secrets("make CFLAGS=-O2 target"),
+            "make CFLAGS=-O2 target"
+        );
+    }
+
+    #[test]
+    fn scrub_preserves_whitespace_and_is_noop_when_no_assignments() {
+        // Exact whitespace preserved; commands with no leading assignment unchanged.
+        assert_eq!(scrub_inline_secrets("  ls   -la  "), "  ls   -la  ");
+        assert_eq!(scrub_inline_secrets(""), "");
+        // UTF-8 safety: multibyte content in args is preserved verbatim.
+        assert_eq!(
+            scrub_inline_secrets("PASSWORD=café echo naïve"),
+            "PASSWORD=[REDACTED] echo naïve"
+        );
     }
 
     #[test]
