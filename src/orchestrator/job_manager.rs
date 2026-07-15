@@ -144,6 +144,20 @@ impl Default for ContainerJobConfig {
     }
 }
 
+/// Host that worker containers use to reach the orchestrator.
+///
+/// Default `host.docker.internal` (resolved via the extra_hosts host-gateway
+/// mapping) is correct for the root Docker bridge. Override with
+/// `IRONCLAW_ORCHESTRATOR_HOST` for runtimes where host-gateway resolves to an
+/// unreachable/blocked address — e.g. rootless Podman maps host-gateway to the
+/// host LAN IP (blocked by the egress firewall), so we point workers at the
+/// docker-bridge gateway `172.17.0.1`, reachable via slirp and firewall-allowed
+/// (local delivery via `lo`).
+fn resolve_orchestrator_host() -> String {
+    std::env::var("IRONCLAW_ORCHESTRATOR_HOST")
+        .unwrap_or_else(|_| "host.docker.internal".to_string())
+}
+
 /// State of a container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContainerState {
@@ -453,10 +467,8 @@ impl ContainerJobManager {
                 })?;
         }
 
-        // Build container configuration
-        // Use host.docker.internal on all platforms — the extra_hosts mapping
-        // below resolves it to the actual host IP via Docker's host-gateway.
-        let orchestrator_host = "host.docker.internal";
+        // Build container configuration. See `resolve_orchestrator_host`.
+        let orchestrator_host = resolve_orchestrator_host();
 
         let orchestrator_url = format!(
             "http://{}:{}",
@@ -1017,6 +1029,16 @@ mod tests {
             vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()],
             "workers must default to public DNS resolvers"
         );
+    }
+
+    #[test]
+    fn orchestrator_host_defaults_to_docker_internal() {
+        // Default preserved for the root Docker bridge; rootless Podman overrides
+        // via IRONCLAW_ORCHESTRATOR_HOST (host-gateway there = blocked LAN IP).
+        // SAFETY: only asserts the default when the override is absent.
+        if std::env::var("IRONCLAW_ORCHESTRATOR_HOST").is_err() {
+            assert_eq!(resolve_orchestrator_host(), "host.docker.internal");
+        }
     }
 
     #[test]
