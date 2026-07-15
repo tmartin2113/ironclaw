@@ -712,10 +712,13 @@ fn unix_socket_candidates_from_env(
 
     if let Some(xdg_runtime_dir) = xdg_runtime_dir {
         push_unique(xdg_runtime_dir.join("docker.sock"));
+        // Rootless Podman's Docker-compatible API socket.
+        push_unique(xdg_runtime_dir.join("podman/podman.sock"));
     }
 
     if let Some(uid) = uid.filter(|value| !value.is_empty()) {
         push_unique(PathBuf::from(format!("/run/user/{uid}/docker.sock")));
+        push_unique(PathBuf::from(format!("/run/user/{uid}/podman/podman.sock")));
     }
 
     candidates
@@ -762,6 +765,8 @@ mod tests {
         assert!(candidates.contains(&PathBuf::from("/home/tester/.colima/default/docker.sock")));
         assert!(candidates.contains(&PathBuf::from("/home/tester/.rd/docker.sock")));
         assert!(candidates.contains(&PathBuf::from("/run/user/1000/docker.sock")));
+        // Rootless Podman Docker-compatible socket (used for autonomous containment).
+        assert!(candidates.contains(&PathBuf::from("/run/user/1000/podman/podman.sock")));
     }
 
     #[tokio::test]
