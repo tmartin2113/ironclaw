@@ -110,39 +110,63 @@ pub(crate) enum SupervisorOutcome {
 }
 
 /// Decide what the supervisor should do given the container's last observed
-/// state and how long the job has been running.
+/// state, the worker's reported completion result (if any), and how long the
+/// job has been running.
 ///
-/// The elapsed-vs-timeout check is a hard safety net (H9): `ContainerState` only
-/// ever advances Creating → Running → Stopped, so a worker that crashes, OOMs,
-/// or hangs without reporting completion would otherwise leave the supervisor
-/// polling forever and permanently hold a scheduler concurrency slot. Once the
-/// job exceeds `timeout` it is reaped as `Failed` regardless of reported state.
+/// A **finished** container (`Stopped` — only ever set by `complete_job` once
+/// the worker POSTs its result, or by `stop_job`) is authoritative: honor the
+/// worker's reported success/failure, NOT the wall-clock. A completed job that
+/// lands at or after the deadline must still be `Completed`, not reaped as a
+/// timeout failure — and its status must reflect the worker's result, not the
+/// container's teardown exit code (`complete_job` SIGKILLs the worker on
+/// cleanup, so the container exit is 137 even on success).
+///
+/// The elapsed-vs-timeout check is a hard safety net (H9) that applies ONLY
+/// while the container is still `Creating`/`Running`: a worker that crashes,
+/// OOMs, or hangs without ever reporting would otherwise hold a scheduler
+/// concurrency slot forever, so once it exceeds `timeout` it is reaped `Failed`.
 pub(crate) fn supervisor_poll_outcome(
     state: Option<ContainerState>,
+    completion_success: Option<bool>,
     elapsed: Duration,
     timeout: Duration,
 ) -> SupervisorOutcome {
-    // Hard safety net first: reap regardless of reported state once past timeout.
-    if elapsed >= timeout {
-        return SupervisorOutcome::Finish(
-            JobState::Failed,
-            format!(
-                "container job exceeded {}s timeout without completing — reaped",
-                timeout.as_secs()
-            ),
-        );
-    }
     match state {
-        Some(ContainerState::Stopped) => {
-            SupervisorOutcome::Finish(JobState::Completed, "container job finished".to_string())
-        }
+        // Worker finished. Honor its reported result regardless of elapsed.
+        Some(ContainerState::Stopped) => match completion_success {
+            Some(false) => {
+                SupervisorOutcome::Finish(JobState::Failed, "worker reported failure".to_string())
+            }
+            // Reported success, or reached Stopped without an explicit report
+            // (only complete_job/stop_job set Stopped) → completed.
+            _ => SupervisorOutcome::Finish(
+                JobState::Completed,
+                "container job finished".to_string(),
+            ),
+        },
         Some(ContainerState::Failed) => {
             SupervisorOutcome::Finish(JobState::Failed, "container job failed".to_string())
         }
-        // Creating / Running before the deadline → keep supervising.
-        Some(ContainerState::Creating | ContainerState::Running) => SupervisorOutcome::KeepPolling,
-        // Handle gone → nothing left to supervise.
-        None => SupervisorOutcome::Stop,
+        // Still creating/running, or the handle has vanished: apply the H9
+        // timeout net here (and only here) so a hung/crashed worker — or an
+        // orphaned job whose handle disappeared — can't hold a scheduler slot
+        // forever. A job that FINISHED (Stopped, above) is never reaped.
+        other => {
+            if elapsed >= timeout {
+                SupervisorOutcome::Finish(
+                    JobState::Failed,
+                    format!(
+                        "container job exceeded {}s timeout without completing — reaped",
+                        timeout.as_secs()
+                    ),
+                )
+            } else if other.is_none() {
+                // Handle gone before the deadline → nothing left to supervise.
+                SupervisorOutcome::Stop
+            } else {
+                SupervisorOutcome::KeepPolling
+            }
+        }
     }
 }
 
@@ -677,9 +701,16 @@ impl Scheduler {
             manager,
         } = prep;
         let context_manager = self.context_manager.clone();
-        // Wall-clock deadline mirrors the host worker's `timeout` (WorkerDeps),
-        // which the container path can't pass into the worker directly. (H9)
-        let job_timeout = self.config.job_timeout;
+        // Wall-clock deadline is the H9 safety net (reap a hung/crashed worker so
+        // it can't hold a scheduler slot forever). A container worker legitimately
+        // takes far longer than a host job: image startup + a full agentic loop +
+        // LLM round-trips proxied through the orchestrator. The host `job_timeout`
+        // default (30s) would reap a healthy job mid-work, so apply a generous
+        // floor for the container path — the net still bounds a truly stuck job.
+        let job_timeout = self
+            .config
+            .job_timeout
+            .max(Duration::from_secs(600));
         let (tx, mut rx) = mpsc::channel::<WorkerMessage>(16);
 
         let handle = tokio::spawn(async move {
@@ -742,8 +773,16 @@ impl Scheduler {
                         _ => {}
                     },
                     _ = ticker.tick() => {
-                        let state = manager.get_handle(job_id).await.map(|h| h.state);
-                        match supervisor_poll_outcome(state, started.elapsed(), job_timeout) {
+                        let handle = manager.get_handle(job_id).await;
+                        let state = handle.as_ref().map(|h| h.state);
+                        // The worker's reported result is authoritative for a
+                        // finished (Stopped) container — the container exit code
+                        // is unreliable (complete_job SIGKILLs on cleanup → 137).
+                        let completion_success = handle
+                            .as_ref()
+                            .and_then(|h| h.completion_result.as_ref())
+                            .map(|r| r.success);
+                        match supervisor_poll_outcome(state, completion_success, started.elapsed(), job_timeout) {
                             SupervisorOutcome::Finish(final_state, reason) => {
                                 // Finalize in the store; a dropped finalize would
                                 // leave the job InProgress with no trace, so log
@@ -1199,6 +1238,7 @@ mod tests {
         let timeout = Duration::from_secs(30);
         let at_deadline = supervisor_poll_outcome(
             Some(ContainerState::Running),
+            None,
             Duration::from_secs(30),
             timeout,
         );
@@ -1206,7 +1246,8 @@ mod tests {
             matches!(at_deadline, SupervisorOutcome::Finish(JobState::Failed, _)),
             "expected Failed reap at the deadline, got {at_deadline:?}"
         );
-        let past_deadline = supervisor_poll_outcome(None, Duration::from_secs(120), timeout);
+        let past_deadline =
+            supervisor_poll_outcome(None, None, Duration::from_secs(120), timeout);
         assert!(
             matches!(
                 past_deadline,
@@ -1217,28 +1258,61 @@ mod tests {
     }
 
     #[test]
+    fn supervisor_honors_worker_result_not_exit_code_or_timeout() {
+        // Regression (Phase 2 G3): a FINISHED (Stopped) container reflects the
+        // worker's reported result — NOT the container teardown exit code
+        // (complete_job SIGKILLs on cleanup → 137) and NOT the wall-clock. A job
+        // that completes at/after the deadline must be Completed, not reaped.
+        let timeout = Duration::from_secs(30);
+        assert!(
+            matches!(
+                supervisor_poll_outcome(
+                    Some(ContainerState::Stopped),
+                    Some(true),
+                    Duration::from_secs(45), // past the deadline
+                    timeout,
+                ),
+                SupervisorOutcome::Finish(JobState::Completed, _)
+            ),
+            "a worker that reported success must be Completed even past the deadline"
+        );
+        assert!(
+            matches!(
+                supervisor_poll_outcome(
+                    Some(ContainerState::Stopped),
+                    Some(false),
+                    Duration::from_secs(5),
+                    timeout,
+                ),
+                SupervisorOutcome::Finish(JobState::Failed, _)
+            ),
+            "a worker that reported failure must be Failed"
+        );
+    }
+
+    #[test]
     fn supervisor_maps_container_states_before_timeout() {
         let timeout = Duration::from_secs(300);
         let short = Duration::from_secs(5);
         assert!(matches!(
-            supervisor_poll_outcome(Some(ContainerState::Stopped), short, timeout),
+            supervisor_poll_outcome(Some(ContainerState::Stopped), Some(true), short, timeout),
             SupervisorOutcome::Finish(JobState::Completed, _)
         ));
         assert!(matches!(
-            supervisor_poll_outcome(Some(ContainerState::Failed), short, timeout),
+            supervisor_poll_outcome(Some(ContainerState::Failed), None, short, timeout),
             SupervisorOutcome::Finish(JobState::Failed, _)
         ));
         assert!(matches!(
-            supervisor_poll_outcome(Some(ContainerState::Running), short, timeout),
+            supervisor_poll_outcome(Some(ContainerState::Running), None, short, timeout),
             SupervisorOutcome::KeepPolling
         ));
         assert!(matches!(
-            supervisor_poll_outcome(Some(ContainerState::Creating), short, timeout),
+            supervisor_poll_outcome(Some(ContainerState::Creating), None, short, timeout),
             SupervisorOutcome::KeepPolling
         ));
         // Handle vanished before the deadline → stop supervising, nothing to reap.
         assert!(matches!(
-            supervisor_poll_outcome(None, short, timeout),
+            supervisor_poll_outcome(None, None, short, timeout),
             SupervisorOutcome::Stop
         ));
     }
