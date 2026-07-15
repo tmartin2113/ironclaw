@@ -30,6 +30,26 @@ const SENSITIVE_PATH_PATTERNS: &[&str] = &[
     "/.bash_history",
     "/.zsh_history",
     "/.histfile",
+    // Write-to-execute / persistence files: writing these grants code
+    // execution on the next shell/login and survives restarts. (pentest SHEL-2)
+    "/.bashrc",
+    "/.bash_profile",
+    "/.bash_login",
+    "/.profile",
+    "/.zshrc",
+    "/.zshenv",
+    "/.zprofile",
+    "/.zlogin",
+    "/.gitconfig",
+    "/.vimrc",
+    "/.config/fish/",
+    "/.config/autostart/",
+    "/.config/systemd/user/",
+    // IronClaw's own state: the libSQL DB (message history + workspace memory in
+    // plaintext) and settings. Covers ironclaw.db / -wal / -shm by substring.
+    // (pentest SHEL-3)
+    "/.ironclaw/ironclaw.db",
+    "/.ironclaw/settings.json",
 ];
 
 /// Sensitive file extensions that indicate cryptographic key material.
@@ -132,6 +152,36 @@ mod tests {
         assert!(is_sensitive_path(Path::new("/home/user/.env")));
         assert!(is_sensitive_path(Path::new("/home/user/.env.local")));
         assert!(is_sensitive_path(Path::new("/home/user/.env.production")));
+    }
+
+    #[test]
+    fn blocks_write_to_execute_persistence_paths() {
+        // pentest SHEL-2: writing these grants code execution on next shell/login.
+        for p in [
+            "/home/user/.bashrc",
+            "/home/user/.zshrc",
+            "/home/user/.profile",
+            "/home/user/.gitconfig",
+            "/home/user/.config/autostart/evil.desktop",
+            "/home/user/.config/systemd/user/evil.service",
+            "/home/user/.config/fish/config.fish",
+        ] {
+            assert!(is_sensitive_path(Path::new(p)), "should block {p}");
+        }
+    }
+
+    #[test]
+    fn blocks_ironclaw_app_state_db() {
+        // pentest SHEL-3: the plaintext history DB (+ WAL/SHM) and settings.
+        assert!(is_sensitive_path(Path::new(
+            "/home/user/.ironclaw/ironclaw.db"
+        )));
+        assert!(is_sensitive_path(Path::new(
+            "/home/user/.ironclaw/ironclaw.db-wal"
+        )));
+        assert!(is_sensitive_path(Path::new(
+            "/home/user/.ironclaw/settings.json"
+        )));
     }
 
     #[test]

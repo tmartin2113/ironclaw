@@ -49,12 +49,20 @@ pub enum ApprovalContext {
     },
 }
 
-/// Tools that produce arbitrary host effects (code execution or filesystem
-/// mutation) and therefore must never run in an uncontained autonomous thread,
-/// regardless of the per-invocation risk level. When the containment sandbox is
-/// active these run inside the worker container instead. (MCP-1 / IC-01)
+/// Tools that reach the host filesystem or execute code, and therefore must not
+/// run in an uncontained autonomous thread, regardless of the per-invocation
+/// risk level: an injected autonomous thread could execute code, write
+/// persistence, OR read arbitrary host files and exfiltrate them, with no human
+/// and no container. When the containment sandbox is active these run inside the
+/// worker container instead. (MCP-1 / IC-01 / pentest SHEL-1)
+///
+/// NOTE: the registered tool names are `read_file` / `write_file` / `list_dir`
+/// (not `file_read`/`file_write`) — see `src/tools/builtin/file.rs`.
 fn is_host_effect_tool(name: &str) -> bool {
-    matches!(name, "shell" | "file_write" | "apply_patch")
+    matches!(
+        name,
+        "shell" | "write_file" | "apply_patch" | "read_file" | "list_dir"
+    )
 }
 
 impl ApprovalContext {
@@ -1279,16 +1287,25 @@ mod tests {
 
     #[test]
     fn autonomous_host_effect_tools_blocked_without_sandbox_at_any_risk() {
-        // MCP-1 / IC-01: without containment, shell/file_write/apply_patch must
-        // NOT run in an autonomous thread at ANY risk level — a "Medium" curl
-        // exfil is as fatal as a "High" rm -rf when there is no human/container.
-        let ctx =
-            ApprovalContext::autonomous_with_tools(["shell".to_string(), "file_write".to_string()]);
+        // MCP-1 / IC-01 / SHEL-1: without containment, host filesystem/exec
+        // tools must NOT run in an autonomous thread at ANY risk level — a
+        // "Medium" curl/read exfil is as fatal as a "High" rm -rf with no
+        // human/container. Uses the REAL registered names (write_file /
+        // read_file / list_dir), not the file_write/file_read misnomers that
+        // previously slipped a live bypass past this very test.
+        let ctx = ApprovalContext::autonomous_with_tools([
+            "shell".to_string(),
+            "write_file".to_string(),
+            "read_file".to_string(),
+        ]);
         assert!(ctx.is_blocked("shell", ApprovalRequirement::UnlessAutoApproved)); // curl exfil (Medium)
         assert!(ctx.is_blocked("shell", ApprovalRequirement::Always)); // rm -rf (High)
-        assert!(ctx.is_blocked("file_write", ApprovalRequirement::UnlessAutoApproved));
+        assert!(ctx.is_blocked("write_file", ApprovalRequirement::UnlessAutoApproved));
         assert!(ctx.is_blocked("apply_patch", ApprovalRequirement::UnlessAutoApproved));
-        // Non-host-effect tools still run autonomously (auto-approve semantics).
+        // SHEL-1: read primitives are the exfil half — blocked uncontained too.
+        assert!(ctx.is_blocked("read_file", ApprovalRequirement::UnlessAutoApproved));
+        assert!(ctx.is_blocked("list_dir", ApprovalRequirement::Never));
+        // Non-host-reaching tools still run autonomously (auto-approve semantics).
         assert!(!ctx.is_blocked("message", ApprovalRequirement::UnlessAutoApproved));
         assert!(!ctx.is_blocked("memory_read", ApprovalRequirement::Never));
     }
