@@ -130,6 +130,14 @@ pub async fn setup_orchestrator(
             claude_code_enabled: config.claude_code.enabled,
             acp_enabled: config.acp.enabled,
             network_name: "ironclaw-jobs".to_string(),
+            // Public DNS: the DOCKER-USER firewall blocks worker egress to the
+            // host's LAN/tailnet DNS forwarders, so workers resolve over the
+            // allowed internet path. Overridable via SANDBOX_WORKER_DNS (comma-sep).
+            worker_dns: std::env::var("SANDBOX_WORKER_DNS")
+                .ok()
+                .map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()]),
         };
         let jm = Arc::new(ContainerJobManager::new(job_config, token_store.clone()));
 

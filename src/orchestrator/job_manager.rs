@@ -112,6 +112,12 @@ pub struct ContainerJobConfig {
     /// containers. Workers still reach the orchestrator via
     /// `host.docker.internal`.
     pub network_name: String,
+    /// Public DNS resolvers for workers. The network-isolation firewall
+    /// (`DOCKER-USER`) blocks worker egress to the host's LAN/tailnet DNS
+    /// forwarders, so containers must resolve via a public server reached over
+    /// the (allowed) internet path. See
+    /// `docs/plans/2026-07-15-egress-lockdown-autonomous-containment-design.md` §5.2.
+    pub worker_dns: Vec<String>,
 }
 
 impl Default for ContainerJobConfig {
@@ -133,6 +139,7 @@ impl Default for ContainerJobConfig {
             claude_code_enabled: false,
             acp_enabled: false,
             network_name: "ironclaw-jobs".to_string(),
+            worker_dns: vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()],
         }
     }
 }
@@ -555,6 +562,7 @@ impl ContainerJobManager {
             cpu_shares: Some(self.config.cpu_shares as i64),
             network_mode: Some(self.config.network_name.clone()),
             extra_hosts: Some(vec!["host.docker.internal:host-gateway".to_string()]),
+            dns: Some(self.config.worker_dns.clone()),
             cap_drop: Some(vec!["ALL".to_string()]),
             cap_add: Some(vec!["CHOWN".to_string()]),
             security_opt: Some(vec!["no-new-privileges:true".to_string()]),
@@ -996,6 +1004,19 @@ mod tests {
         let cfg = ContainerJobConfig::default();
         assert_eq!(cfg.network_name, "ironclaw-jobs");
         assert_ne!(cfg.network_name, "bridge", "workers must not share the default bridge");
+    }
+
+    #[test]
+    fn worker_config_defaults_public_dns() {
+        // The DOCKER-USER firewall blocks worker egress to the host's LAN/tailnet
+        // DNS forwarders, so workers must resolve via a public server reached over
+        // the allowed internet path.
+        let cfg = ContainerJobConfig::default();
+        assert_eq!(
+            cfg.worker_dns,
+            vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()],
+            "workers must default to public DNS resolvers"
+        );
     }
 
     #[test]
