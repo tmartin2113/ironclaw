@@ -118,3 +118,11 @@ This model makes the entire proxy/sandbox-manager stack dead:
 - **Worker DNS.** Public resolver required (§5.2); verified in smoke.
 - **`172.16.0.0/12` blanket drop vs docker.** Workers need `172.21.0.1` (orchestrator) — explicitly accepted above the drop; the drop covers other `172.x`. Host agent doesn't reach docker subnets directly (loopback published ports), so the host drop is safe — verified in smoke.
 - **nftables vs existing rules.** Docker manages its own iptables; use `DOCKER-USER` (Docker-sanctioned) for worker rules and a separate `inet` table for the host owner-match to avoid clobbering Docker's chains.
+
+## Phase 1 validation (2026-07-15)
+Host owner-match spike run live (temporary `inet ironclaw_egress_test`, uid `ironclaw`=**994**, auto-removed):
+- internet `200`, DNS `OK`, Ollama loopback `200`, pg loopback `REACHABLE` — **open internet + localhost intact**.
+- LAN router (`192.168.1.1`) `000`/BLOCKED, tailnet MagicDNS (`100.100.100.100`) `000`/BLOCKED — **internal blocked**.
+- Live agent unaffected during the spike: gateway `200`, deep-health `db:ok llm:ok`.
+- Baseline confirmed: existing tables are Docker's `ip*` iptables-nft; the host rule's separate `inet` table does not clobber them.
+**Conclusion:** the §5.1 host policy is correct as written (uid 994, allow lo+established+internet, drop private). Proceed to persist (Task 3) + worker rules (Task 4).
