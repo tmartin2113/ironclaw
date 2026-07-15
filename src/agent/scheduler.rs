@@ -424,9 +424,13 @@ impl Scheduler {
     }
 
     async fn autonomous_approval_context(&self, user_id: &str) -> ApprovalContext {
-        ApprovalContext::autonomous_with_tools(
+        // Tie destructive (Always-tier) autonomous execution to containment: when
+        // `autonomous_sandbox` is off there is no container and no human, so those
+        // tools are blocked outright; when on, the contained worker governs. (MCP-1)
+        ApprovalContext::autonomous_with_tools_sandboxed(
             autonomous_allowed_tool_names(&self.tools, self.extension_manager.as_ref(), user_id)
                 .await,
+            self.config.autonomous_sandbox,
         )
     }
 
@@ -1667,11 +1671,12 @@ mod tests {
     async fn test_execute_tool_task_autonomous_with_permissions() {
         let (tools, cm, safety, job_id) = setup_tools_and_job().await;
 
-        // Autonomous context with explicit permission for both tools.
-        let ctx = ApprovalContext::autonomous_with_tools([
-            "soft_gate".to_string(),
-            "hard_gate".to_string(),
-        ]);
+        // Contained autonomous context with explicit permission for both tools
+        // (Always-tier tools only run autonomously under containment). (MCP-1)
+        let ctx = ApprovalContext::autonomous_with_tools_sandboxed(
+            ["soft_gate".to_string(), "hard_gate".to_string()],
+            true,
+        );
 
         let result = Scheduler::execute_tool_task(
             tools.clone(),

@@ -40,37 +40,81 @@ pub enum ApprovalContext {
     Autonomous {
         /// Tool names that may run autonomously for this job/run.
         allowed_tools: std::collections::HashSet<String>,
+        /// Whether this autonomous run is executing inside the containment
+        /// sandbox (`autonomous_sandbox`). When false, `Always`-tier
+        /// (destructive) tool invocations are blocked outright — there is
+        /// neither a container to contain them nor a human to approve them.
+        /// When true, the container is the isolation and the allowlist governs.
+        sandboxed: bool,
     },
 }
 
+/// Tools that produce arbitrary host effects (code execution or filesystem
+/// mutation) and therefore must never run in an uncontained autonomous thread,
+/// regardless of the per-invocation risk level. When the containment sandbox is
+/// active these run inside the worker container instead. (MCP-1 / IC-01)
+fn is_host_effect_tool(name: &str) -> bool {
+    matches!(name, "shell" | "file_write" | "apply_patch")
+}
+
 impl ApprovalContext {
-    /// Create an autonomous context with no allowed tools.
+    /// Create an autonomous context with no allowed tools (not sandboxed).
     pub fn autonomous() -> Self {
         Self::Autonomous {
             allowed_tools: std::collections::HashSet::new(),
+            sandboxed: false,
         }
     }
 
-    /// Create an autonomous context with specific allowed tools.
+    /// Create an autonomous context with specific allowed tools (not sandboxed —
+    /// `Always`-tier tools are blocked; use `autonomous_with_tools_sandboxed`
+    /// when the containment sandbox is active).
     pub fn autonomous_with_tools(tools: impl IntoIterator<Item = String>) -> Self {
+        Self::autonomous_with_tools_sandboxed(tools, false)
+    }
+
+    /// Create an autonomous context with specific allowed tools, declaring
+    /// whether the run is contained by the `autonomous_sandbox`.
+    pub fn autonomous_with_tools_sandboxed(
+        tools: impl IntoIterator<Item = String>,
+        sandboxed: bool,
+    ) -> Self {
         Self::Autonomous {
             allowed_tools: tools.into_iter().collect(),
+            sandboxed,
         }
     }
 
     /// Check whether a tool invocation is blocked in this context.
     ///
-    /// - `Never` tools are always allowed (no approval needed).
-    /// - `UnlessAutoApproved` tools are allowed in autonomous contexts
-    ///   (autonomous execution implies auto-approve).
-    /// - `Always` tools are only allowed if explicitly listed in `allowed_tools`.
+    /// In an autonomous (no-human) context:
+    /// - `Never` tools are always allowed.
+    /// - Host-effect tools (`shell`, `file_write`, `apply_patch`) are blocked
+    ///   outright when NOT sandboxed, at *any* risk level — an injected
+    ///   autonomous thread must not exec/mutate the host with no container and
+    ///   no human, and the shell risk model rates exfil (`curl -d @secrets`) as
+    ///   only Medium, so gating on the per-call requirement is insufficient.
+    ///   (MCP-1 / pentest IC-01)
+    /// - Otherwise `UnlessAutoApproved` tools run (autonomous implies
+    ///   auto-approve); `Always` tools are blocked unless sandboxed AND
+    ///   explicitly allow-listed (the container provides the isolation).
     pub fn is_blocked(&self, tool_name: &str, requirement: ApprovalRequirement) -> bool {
         match self {
-            Self::Autonomous { allowed_tools } => match requirement {
-                ApprovalRequirement::Never => false,
-                ApprovalRequirement::UnlessAutoApproved => false,
-                ApprovalRequirement::Always => !allowed_tools.contains(tool_name),
-            },
+            Self::Autonomous {
+                allowed_tools,
+                sandboxed,
+            } => {
+                if !*sandboxed && is_host_effect_tool(tool_name) {
+                    return true;
+                }
+                match requirement {
+                    ApprovalRequirement::Never => false,
+                    ApprovalRequirement::UnlessAutoApproved => false,
+                    ApprovalRequirement::Always => {
+                        !*sandboxed || !allowed_tools.contains(tool_name)
+                    }
+                }
+            }
         }
     }
 
@@ -1206,21 +1250,58 @@ mod tests {
     #[test]
     fn test_approval_context_autonomous_blocks_always_but_allows_soft() {
         let ctx = ApprovalContext::autonomous();
-        // Never and UnlessAutoApproved are always allowed in autonomous context
-        assert!(!ctx.is_blocked("shell", ApprovalRequirement::Never));
-        assert!(!ctx.is_blocked("shell", ApprovalRequirement::UnlessAutoApproved));
-        // Always tools are blocked unless explicitly listed
+        // Never / soft NON-host-effect tools run in an autonomous context.
+        assert!(!ctx.is_blocked("memory_read", ApprovalRequirement::Never));
+        assert!(!ctx.is_blocked("message", ApprovalRequirement::UnlessAutoApproved));
+        // Always-tier tools are blocked (not sandboxed, empty allowlist).
         assert!(ctx.is_blocked("shell", ApprovalRequirement::Always));
     }
 
     #[test]
     fn test_approval_context_autonomous_with_tools_allows_registered_name() {
+        // Not sandboxed: non-host-effect soft tools run; host-effect and
+        // Always-tier are blocked even when listed — the allowlist only governs
+        // under containment (MCP-1 / IC-01).
         let ctx =
             ApprovalContext::autonomous_with_tools(["shell".to_string(), "message".to_string()]);
-        assert!(!ctx.is_blocked("shell", ApprovalRequirement::Never));
-        assert!(!ctx.is_blocked("shell", ApprovalRequirement::Always));
-        assert!(!ctx.is_blocked("message", ApprovalRequirement::Always));
+        assert!(!ctx.is_blocked("message", ApprovalRequirement::UnlessAutoApproved));
+        assert!(ctx.is_blocked("shell", ApprovalRequirement::UnlessAutoApproved)); // host-effect
+        assert!(ctx.is_blocked("shell", ApprovalRequirement::Always));
         assert!(ctx.is_blocked("http", ApprovalRequirement::Always));
+        // Under containment, the listed tools are permitted.
+        let sandboxed = ApprovalContext::autonomous_with_tools_sandboxed(
+            ["shell".to_string(), "message".to_string()],
+            true,
+        );
+        assert!(!sandboxed.is_blocked("message", ApprovalRequirement::Always));
+        assert!(!sandboxed.is_blocked("shell", ApprovalRequirement::UnlessAutoApproved));
+    }
+
+    #[test]
+    fn autonomous_host_effect_tools_blocked_without_sandbox_at_any_risk() {
+        // MCP-1 / IC-01: without containment, shell/file_write/apply_patch must
+        // NOT run in an autonomous thread at ANY risk level — a "Medium" curl
+        // exfil is as fatal as a "High" rm -rf when there is no human/container.
+        let ctx =
+            ApprovalContext::autonomous_with_tools(["shell".to_string(), "file_write".to_string()]);
+        assert!(ctx.is_blocked("shell", ApprovalRequirement::UnlessAutoApproved)); // curl exfil (Medium)
+        assert!(ctx.is_blocked("shell", ApprovalRequirement::Always)); // rm -rf (High)
+        assert!(ctx.is_blocked("file_write", ApprovalRequirement::UnlessAutoApproved));
+        assert!(ctx.is_blocked("apply_patch", ApprovalRequirement::UnlessAutoApproved));
+        // Non-host-effect tools still run autonomously (auto-approve semantics).
+        assert!(!ctx.is_blocked("message", ApprovalRequirement::UnlessAutoApproved));
+        assert!(!ctx.is_blocked("memory_read", ApprovalRequirement::Never));
+    }
+
+    #[test]
+    fn autonomous_contained_run_governed_by_allowlist() {
+        // With containment active, the container is the isolation, so the
+        // allowlist governs: a listed tool may run, an unlisted Always-tier one
+        // is still blocked.
+        let ctx = ApprovalContext::autonomous_with_tools_sandboxed(["shell".to_string()], true);
+        assert!(!ctx.is_blocked("shell", ApprovalRequirement::UnlessAutoApproved));
+        assert!(!ctx.is_blocked("shell", ApprovalRequirement::Always));
+        assert!(ctx.is_blocked("rm_all", ApprovalRequirement::Always));
     }
 
     #[test]
@@ -1254,8 +1335,10 @@ mod tests {
 
     #[test]
     fn test_is_blocked_or_default_with_some_delegates() {
-        let ctx = Some(ApprovalContext::autonomous_with_tools(
+        // Sandboxed autonomous context: the allowlist governs Always-tier tools.
+        let ctx = Some(ApprovalContext::autonomous_with_tools_sandboxed(
             ["shell".to_string()],
+            true,
         ));
         assert!(!ApprovalContext::is_blocked_or_default(
             &ctx,
@@ -1265,6 +1348,15 @@ mod tests {
         assert!(ApprovalContext::is_blocked_or_default(
             &ctx,
             "other",
+            ApprovalRequirement::Always
+        ));
+        // Not sandboxed: even the listed Always-tier tool is blocked (MCP-1).
+        let unsandboxed = Some(ApprovalContext::autonomous_with_tools(
+            ["shell".to_string()],
+        ));
+        assert!(ApprovalContext::is_blocked_or_default(
+            &unsandboxed,
+            "shell",
             ApprovalRequirement::Always
         ));
         // UnlessAutoApproved is allowed in autonomous context (auto-approved)

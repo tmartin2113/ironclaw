@@ -2308,11 +2308,15 @@ mod tests {
             "Always tool should be blocked without permission"
         );
 
+        // Under containment (sandboxed), an allow-listed Always-tier tool runs.
         let worker_allowed = make_worker_with_approval(
             vec![Arc::new(AlwaysApprovalTool)],
-            Some(crate::tools::ApprovalContext::autonomous_with_tools([
-                "always_approval".to_string(),
-            ])),
+            Some(
+                crate::tools::ApprovalContext::autonomous_with_tools_sandboxed(
+                    ["always_approval".to_string()],
+                    true,
+                ),
+            ),
         )
         .await;
         let result = worker_allowed
@@ -2321,7 +2325,7 @@ mod tests {
         assert!(
             /* safety: test */
             result.is_ok(),
-            "Always tool should be allowed with permission"
+            "Always tool should be allowed with permission under containment"
         );
     }
 
@@ -2415,21 +2419,26 @@ mod tests {
         // Scenario 3: Both levels allow → ALLOWED
         let worker = make_worker_with_approval(
             vec![Arc::new(AlwaysApprovalTool)],
-            // Worker-level allows
-            Some(crate::tools::ApprovalContext::autonomous_with_tools([
-                "always_approval".to_string(),
-            ])),
+            // Worker-level allows (under containment).
+            Some(
+                crate::tools::ApprovalContext::autonomous_with_tools_sandboxed(
+                    ["always_approval".to_string()],
+                    true,
+                ),
+            ),
         )
         .await;
 
-        // Job-level also allows
+        // Job-level also allows (under containment).
         worker
             .context_manager()
             .update_context(worker.job_id, |ctx| {
-                ctx.approval_context =
-                    Some(crate::tools::ApprovalContext::autonomous_with_tools([
-                        "always_approval".to_string(),
-                    ]));
+                ctx.approval_context = Some(
+                    crate::tools::ApprovalContext::autonomous_with_tools_sandboxed(
+                        ["always_approval".to_string()],
+                        true,
+                    ),
+                );
             })
             .await
             .unwrap();
@@ -2439,7 +2448,7 @@ mod tests {
             .await;
         assert!(
             result.is_ok(),
-            "Tool should be allowed when both job-level and worker-level allow it"
+            "Tool should be allowed when both levels allow it under containment"
         );
     }
 
