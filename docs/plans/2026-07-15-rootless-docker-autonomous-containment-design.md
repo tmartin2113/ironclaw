@@ -1,9 +1,13 @@
-# Rootless Docker for Autonomous Containment — Design
+# Rootless Container Engine for Autonomous Containment — Design
 
 **Date:** 2026-07-15
 **Branch:** `feat/inbound-slack-voice`
-**Status:** Design — pending review
+**Status:** Design — engine chosen: **Podman rootless**
 **Unblocks:** Phase 2 (autonomous containment) of the network-isolation work.
+
+## 0. Engine decision — Podman rootless (not rootless Docker)
+
+This box runs **Ubuntu's `docker.io`** (no rootless daemon scripts) and Docker's `docker-ce-rootless-extras` isn't in its repos; adding Docker's official repo would risk the live root Docker daemon (pg/owui/MCP containers). **Podman 4.9.3 is in Ubuntu's repos**, rootless-native, and exposes a **Docker-compatible API socket** — so the orchestrator connects via `DOCKER_HOST` with **no code change**, with the *same* security (user-ns, no host-root escape) and *same* egress inheritance (Podman rootless also uses `slirp4netns` → worker traffic is uid-`ironclaw`). It does **not** touch the live root Docker. Everywhere below, "rootless Docker" ⇒ **Podman rootless**; deltas: socket `unix:///run/user/994/podman/podman.sock` (via `podman system service`); image load `docker save | podman load`; **new bring-up gate G0 — Docker-API compatibility** (`bollard` create/start/wait/logs + the hardened HostConfig against Podman's socket).
 
 ## 1. Problem
 
