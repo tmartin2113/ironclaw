@@ -1,106 +1,38 @@
-//! Docker execution sandbox for secure command execution.
+//! Docker primitives for worker/container execution.
 //!
-//! This module provides a complete sandboxing solution for running untrusted commands:
-//! - **Container isolation**: Commands run in ephemeral Docker containers
-//! - **Network proxy**: All network traffic goes through a validating proxy
-//! - **Credential injection**: Secrets are injected by the proxy, never exposed in containers
-//! - **Resource limits**: Memory, CPU, and timeout enforcement
+//! This module provides the low-level Docker building blocks used by the
+//! orchestrator worker path and the setup wizard:
+//! - [`check_docker`] / [`detect`] — detect Docker availability and platform.
+//! - [`ContainerRunner`] / [`connect_docker`] — create/run/clean up containers.
+//! - [`SandboxConfig`] / [`SandboxPolicy`] / [`ResourceLimits`] — config types.
 //!
-//! # Architecture
+//! # Network isolation
 //!
-//! ```text
-//! ┌─────────────────────────────────────────────────────────────────────────────┐
-//! │                           Sandbox System                                     │
-//! │                                                                              │
-//! │  ┌─────────────────────────────────────────────────────────────────────┐    │
-//! │  │                        SandboxManager                                │    │
-//! │  │                                                                      │    │
-//! │  │  • Coordinates container creation and execution                     │    │
-//! │  │  • Manages proxy lifecycle                                          │    │
-//! │  │  • Enforces resource limits                                         │    │
-//! │  └─────────────────────────────────────────────────────────────────────┘    │
-//! │           │                              │                                   │
-//! │           ▼                              ▼                                   │
-//! │  ┌──────────────────┐          ┌───────────────────┐                        │
-//! │  │   Container      │          │   Network Proxy   │                        │
-//! │  │   Runner         │          │                   │                        │
-//! │  │                  │          │  • Allowlist      │                        │
-//! │  │  • Create        │◀────────▶│  • Credentials    │                        │
-//! │  │  • Execute       │          │  • Logging        │                        │
-//! │  │  • Cleanup       │          │                   │                        │
-//! │  └──────────────────┘          └───────────────────┘                        │
-//! │           │                              │                                   │
-//! │           ▼                              ▼                                   │
-//! │  ┌──────────────────┐          ┌───────────────────┐                        │
-//! │  │     Docker       │          │     Internet      │                        │
-//! │  │                  │          │   (allowed hosts) │                        │
-//! │  └──────────────────┘          └───────────────────┘                        │
-//! └─────────────────────────────────────────────────────────────────────────────┘
-//! ```
+//! Network egress is **no longer** enforced by an in-process allow-list proxy.
+//! It is enforced by a host kernel firewall (nftables owner-match on uid
+//! `ironclaw` + `DOCKER-USER` rules on the worker subnet): the agent and its
+//! workers get open internet but cannot reach the internal LAN/tailnet/pg/
+//! sibling containers. See
+//! `docs/plans/2026-07-15-egress-lockdown-autonomous-containment-design.md`.
+//! The former `SandboxManager` + `proxy` submodule were removed as dead code
+//! once that firewall superseded them.
 //!
-//! # Sandbox Policies
+//! # Container hardening (worker path, `src/orchestrator/job_manager.rs`)
 //!
-//! | Policy | Filesystem | Network | Use Case |
-//! |--------|------------|---------|----------|
-//! | `ReadOnly` | Read workspace | Proxied | Explore code, fetch docs |
-//! | `WorkspaceWrite` | Read/write workspace | Proxied | Build software, run tests |
-//! | `FullAccess` | Full host | Full | Direct execution (no sandbox) |
-//!
-//! # Example
-//!
-//! ```rust,no_run
-//! use ironclaw::sandbox::{SandboxManager, SandboxManagerBuilder, SandboxPolicy};
-//! use std::collections::HashMap;
-//! use std::path::Path;
-//!
-//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let manager = SandboxManagerBuilder::new()
-//!     .enabled(true)
-//!     .policy(SandboxPolicy::WorkspaceWrite)
-//!     .build();
-//!
-//! manager.initialize().await?;
-//!
-//! let result = manager.execute(
-//!     "cargo build --release",
-//!     Path::new("/workspace/my-project"),
-//!     HashMap::new(),
-//! ).await?;
-//!
-//! println!("Exit code: {}", result.exit_code);
-//! println!("Output: {}", result.output);
-//!
-//! manager.shutdown().await;
-//! # Ok(())
-//! # }
-//! ```
-//!
-//! # Security Properties
-//!
-//! - **No credentials in containers**: Environment variables with secrets never enter containers
-//! - **Network isolation**: All traffic routes through the proxy (validated domains only)
-//! - **Non-root execution**: Containers run as UID 1000
-//! - **Read-only root**: Container filesystem is read-only (except workspace mount)
-//! - **Capability dropping**: All Linux capabilities dropped, only essential ones added back
-//! - **Auto-cleanup**: Containers are removed after execution (--rm + explicit cleanup)
-//! - **Timeout enforcement**: Commands are killed after the timeout
+//! - Non-root execution (UID 1000); all Linux capabilities dropped, only
+//!   essential ones added back; `no-new-privileges`.
+//! - Dedicated `ironclaw-jobs` docker network (not the default bridge).
+//! - `/tmp` tmpfs; workspace bind only; auto-cleanup after execution.
 
 pub mod config;
 pub mod container;
 pub mod detect;
 pub mod error;
-pub mod manager;
-pub mod proxy;
 
 pub use config::{ResourceLimits, SandboxConfig, SandboxPolicy};
 pub use container::{ContainerOutput, ContainerRunner, connect_docker};
 pub use detect::{DockerDetection, DockerStatus, Platform, check_docker};
 pub use error::{Result, SandboxError};
-pub use manager::{ExecOutput, SandboxManager, SandboxManagerBuilder};
-pub use proxy::{
-    CredentialResolver, DefaultPolicyDecider, DomainAllowlist, EnvCredentialResolver, HttpProxy,
-    NetworkDecision, NetworkPolicyDecider, NetworkProxyBuilder, NetworkRequest,
-};
 
 /// Default allowlist getter (re-export for convenience).
 pub fn default_allowlist() -> Vec<String> {

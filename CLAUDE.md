@@ -194,11 +194,14 @@ src/
 ├── estimation/         # Cost/time/value estimation with EMA learning
 ├── evaluation/         # Success evaluation (rule-based, LLM-based)
 │
-├── sandbox/            # Docker execution sandbox
+├── sandbox/            # Docker primitives (detection + ContainerRunner + config)
 │   ├── config.rs       # SandboxConfig, SandboxPolicy enum (ReadOnly/WorkspaceWrite/FullAccess)
-│   ├── manager.rs      # SandboxManager orchestration
 │   ├── container.rs    # ContainerRunner, Docker lifecycle
-│   └── proxy/          # Network proxy: domain allowlist, credential injection, CONNECT tunnel
+│   └── detect.rs       # Docker availability/platform detection
+│                       # NOTE: network egress is enforced by the HOST FIREWALL
+│                       # (nftables owner-match + DOCKER-USER), not an in-process
+│                       # proxy. The former manager.rs + proxy/ were deleted once
+│                       # that firewall superseded them (2026-07-15).
 │
 ├── secrets/            # Secrets management (AES-256-GCM, OS keychain for master key)
 │

@@ -3064,8 +3064,7 @@ impl SetupWizard {
         // Images that contain '/' look like registry references (e.g.
         // "ghcr.io/nearai/ironclaw-worker:v1"). For those, or when
         // auto_pull_image is enabled, attempt a pull before offering a
-        // local build — the runtime would do the same thing via
-        // SandboxManager::ensure_ready().
+        // local build.
         let is_registry_image = image_name.contains('/');
         if is_registry_image || self.settings.sandbox.auto_pull_image {
             print_info(&format!("Attempting to pull '{}'...", image_name));
