@@ -69,6 +69,26 @@ Rationale: the worker path is already live, hardened (`cap_drop:ALL`, `no-new-pr
 
 This is the security-preserving answer to "can the agent manage its own allow-list?": **read freely, widen only by human decision.** The allow-list stays a real anti-exfil control.
 
+### 5.6 Host-side egress (the larger surface)
+
+The container path is the *smaller* slice. The agent brain and most tools run on the **host** as uid `ironclaw`, egressing freely via the LAN — bypassing the container network entirely:
+- **All MCP servers** (`playwright`, `msb`, `ocr`, `vibe-trading`, `worldmonitor`, `trek`) run as host children of the ironclaw process. `browser_navigate` can reach any URL → exfil via URL params, or ingest attacker content.
+- **Builtin `http` / `web_fetch` tools** make in-process host calls.
+- **Interactive `shell`** runs on the host (Phase 3 / Tier B).
+
+Two tiers close this:
+
+**Tier A — route host tool egress through the same allow-list proxy (Phase 1, voluntary).**
+- Inject `HTTP_PROXY`/`HTTPS_PROXY = http://<jobs-gateway>:<port>` + `NO_PROXY=localhost,127.0.0.1,::1` into every MCP stdio server spawn (`src/tools/mcp/factory.rs:65`, merged into the `env` map before `spawn_stdio`).
+- Configure the builtin `http`/`web_fetch` reqwest client (`src/tools/builtin/http.rs:231`) with `.proxy(reqwest::Proxy::all(endpoint))` + a `NO_PROXY` for loopback.
+- Chromium/playwright honor `HTTP_PROXY`, so a non-allow-listed `browser_navigate` gets a `403`. **Fail-closed:** if the proxy is down, the pointed-at endpoint refuses → no egress.
+- **Rollout note:** forcing MCP servers through the allow-list may break ones that hit un-seeded domains (`worldmonitor`, `trek`, `vibe-trading`). Expected — they fail loudly, the domain lands in `egress_log`, the operator approves via `egress_allow_domain`. Seed those domains up front where known.
+- **Limit:** voluntary. A raw host `shell curl` that unsets `HTTP_PROXY` still egresses. Tier B closes that.
+
+**Tier B — tamper-proof kernel floor (Phase 1.5).** See Phase 1.5 below.
+
+**Deterministic endpoint:** use a fixed `SANDBOX_EGRESS_PROXY_PORT` (not port 0) so the endpoint `http://<jobs-gateway>:<port>` is knowable before the proxy starts and can be injected into MCP spawns + http clients regardless of startup ordering. The gateway IP is reachable from both host processes and `ironclaw-jobs` containers, and is not LAN-routable (not exposed).
+
 ## 6. Phasing
 
 ### Phase 1 — Egress lockdown (H3)
@@ -91,8 +111,17 @@ Build + test entirely against **manual worker runs** (no autonomous flip yet →
 
 **Exit criteria:** autonomous job does real contained work; host FS + secrets invisible; egress denied except allow-list; `H9` hung-worker reaper confirmed active.
 
+### Phase 1.5 — Tamper-proof host egress floor (Tier B)
+Make host egress unbypassable, not merely cooperative:
+1. Run the allow-list proxy under a dedicated uid `ironclaw-egress` (separate service/process) that *is* permitted outbound.
+2. `nftables` owner-match on the `output` chain: for uid `ironclaw`, `drop` all outbound except → loopback (Ollama `127.0.0.1:11434`, pg `127.0.0.1:5432`), DNS (`53`), and the proxy listen address:port; allow uid `ironclaw-egress` out.
+3. Result: playwright, MCP, `http`/`web_fetch`, and raw `shell curl` alike physically cannot egress except through the allow-list — regardless of `HTTP_PROXY` cooperation. Also covers interactive `shell` without waiting for Phase 3.
+4. Careful, reversible bring-up (this is a host firewall): snapshot ruleset, apply, smoke-test (agent LLM call, an allowed fetch, pg, a denied fetch), rollback on any break. Guard against locking out the box's own management paths.
+
+**Exit criteria:** with `HTTP_PROXY` unset, a host `curl https://attacker.example` from uid `ironclaw` is dropped at the kernel; `curl` to an allow-listed host via the proxy succeeds; Ollama/pg/DNS unaffected.
+
 ### Phase 3 — Interactive containment (H1 interactive half) — **DEFERRED**
-Not in this spec. Would route the six side-effecting tools through the worker for interactive turns and fix the `app.rs` registration gate so `sandbox.enabled=true` contains rather than removes tools.
+Not in this spec. Would route the six side-effecting tools through the worker for interactive turns and fix the `app.rs` registration gate so `sandbox.enabled=true` contains rather than removes tools. (Tier B already covers the interactive `shell` *egress* even before Phase 3 lands the *filesystem/exec* containment.)
 
 ## 7. Error handling & fail-closed
 - **Proxy down / not started:** with `internal:true`, workers have no direct outbound, so a missing proxy = egress simply fails (fail-closed by construction). The orchestrator logs loudly and refuses to mark itself egress-ready.
@@ -115,8 +144,7 @@ Not in this spec. Would route the six side-effecting tools through the worker fo
 After Phase 1 exit criteria pass: delete `src/sandbox/manager.rs` + `src/sandbox/container.rs` (the orphaned runtime), keep the proxy under `src/orchestrator/proxy/`, and remove the now-dead `ShellTool::with_sandbox` seam if nothing else uses it. Grep for references; update `CLAUDE.md` (the "Engine v2 Per-Project Sandbox" and sandbox sections) and `src/tools/README.md`.
 
 ## 11. Out of scope
-- Interactive tool containment (Phase 3).
-- Host-side `shell` egress control (would need `HTTP_PROXY` to survive `SAFE_ENV_VARS` scrub; only relevant once interactive is contained).
+- Interactive tool *filesystem/exec* containment (Phase 3). Interactive `shell` *egress* is covered by Tier B (Phase 1.5).
 - Per-job credential injection through the proxy (proxy supports it; not wired here).
 - Deny-log DB persistence (in-memory for v1).
 - H5 (master-key placement), H8 (off-host backup) — separate items.

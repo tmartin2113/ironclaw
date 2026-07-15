@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Lock all worker-container network egress behind a deny-by-default domain allow-list proxy, with the agent able to read its own deny-logs and propose (human-approved) allow-list additions.
+**Goal:** Route both worker-container AND host-side agent egress (MCP servers incl. playwright, `http`/`web_fetch`) through a single deny-by-default domain allow-list proxy, with the agent able to read its own deny-logs and propose (human-approved) allow-list additions.
 
-**Architecture:** Consolidate on the live orchestrator worker container. Make the `ironclaw-jobs` docker network `internal:true` (no direct outbound), start one shared allow-list HTTP proxy on the host bound to a container-reachable interface, inject `HTTP(S)_PROXY` into every worker so all egress flows through it. Reuse the existing (orphaned) proxy in `src/sandbox/proxy/` in place. Add two tools: `egress_log` (read-only) and `egress_allow_domain` (`Always`-tier, human-approved, blocked in autonomous contexts). Retire the now-dead standalone `SandboxManager` runtime at the end.
+**Architecture:** Consolidate on the live orchestrator worker container. Make the `ironclaw-jobs` docker network `internal:true` (no direct outbound), start one shared allow-list HTTP proxy on the host bound to the `ironclaw-jobs` gateway (reachable by both containers and host processes, not LAN-exposed), inject `HTTP(S)_PROXY` into every worker so all container egress flows through it. **Tier A:** also inject the proxy into host MCP server spawns and the builtin `http`/`web_fetch` clients so playwright and http-tool egress route through the same allow-list (voluntary; the tamper-proof kernel floor is Tier B / Phase 1.5). Reuse the existing (orphaned) proxy in `src/sandbox/proxy/` in place. Add two tools: `egress_log` (read-only) and `egress_allow_domain` (`Always`-tier, human-approved, blocked in autonomous contexts). Retire the now-dead standalone `SandboxManager` runtime at the end.
 
 **Tech Stack:** Rust, tokio, bollard (Docker), axum/reqwest (proxy), `#[async_trait]`, thiserror.
 
@@ -1140,6 +1140,159 @@ git commit -m "refactor(sandbox): retire orphaned SandboxManager runtime superse
 
 ---
 
+## Tier A — Host tool egress through the allow-list proxy
+
+Host processes (MCP servers, `http`/`web_fetch`) egress freely on the host; Tier A routes them through the same proxy. **Prerequisite:** Task 8 exposes the deterministic endpoint. Add to `EgressController` an `endpoint: String` field + `pub fn endpoint(&self) -> &str`, and add `pub egress_endpoint: Option<String>` to `OrchestratorSetup` (set to the same `format!("http://{bind_ip}:{port}")`). Use a **fixed** `SANDBOX_EGRESS_PROXY_PORT` (already defaulted to `39900`, not `0`) so the endpoint is deterministic.
+
+---
+
+### Task 14: Inject `HTTP(S)_PROXY` into MCP server spawns
+
+**Files:**
+- Create/modify: a pure helper (e.g. in `src/tools/mcp/config.rs`) `inject_proxy_env(servers, endpoint)`.
+- Modify: `src/app.rs:821` — apply the helper to loaded servers before they spawn, using `setup.egress_endpoint`.
+
+**Interfaces:**
+- Consumes: the loaded MCP server config collection (confirm the type at `src/tools/mcp/config.rs`; each stdio server carries an `env` map).
+- Produces: `pub fn inject_proxy_env(servers: &mut [McpServerConfig], endpoint: &str)` that sets `HTTP_PROXY`/`HTTPS_PROXY`/`http_proxy`/`https_proxy` = endpoint and `NO_PROXY`/`no_proxy` = `localhost,127.0.0.1,::1` on each **stdio** server's env, without overwriting an env value the user set explicitly.
+
+- [ ] **Step 1: Write the failing test**
+
+In `src/tools/mcp/config.rs` `mod tests` (adapt `McpServerConfig` construction to the real type — `grep -n "struct McpServerConfig\|pub env" src/tools/mcp/config.rs`):
+```rust
+#[test]
+fn inject_proxy_env_sets_stdio_proxy_and_noproxy() {
+    let mut servers = vec![stdio_server_for_test("playwright", /*env*/ Default::default())];
+    inject_proxy_env(&mut servers, "http://172.21.0.1:39900");
+    let env = stdio_env(&servers[0]);
+    assert_eq!(env.get("HTTP_PROXY").map(String::as_str), Some("http://172.21.0.1:39900"));
+    assert_eq!(env.get("HTTPS_PROXY").map(String::as_str), Some("http://172.21.0.1:39900"));
+    assert!(env.get("NO_PROXY").unwrap().contains("127.0.0.1"));
+}
+
+#[test]
+fn inject_proxy_env_does_not_clobber_user_set() {
+    let mut env = std::collections::HashMap::new();
+    env.insert("HTTP_PROXY".to_string(), "http://user-set:1".to_string());
+    let mut servers = vec![stdio_server_for_test("x", env)];
+    inject_proxy_env(&mut servers, "http://172.21.0.1:39900");
+    assert_eq!(stdio_env(&servers[0]).get("HTTP_PROXY").map(String::as_str), Some("http://user-set:1"));
+}
+```
+
+- [ ] **Step 2: Run to verify it fails**
+
+Run: `cargo test -p ironclaw tools::mcp::config::tests::inject_proxy_env`
+Expected: FAIL — helper undefined.
+
+- [ ] **Step 3: Implement the helper**
+
+```rust
+/// Route stdio MCP servers through the egress allow-list proxy. Sets the
+/// conventional proxy vars (both cases) + NO_PROXY for loopback, without
+/// overwriting a value the user configured explicitly. HTTP-transport servers
+/// are left untouched (they connect from the host process, covered by Tier B).
+pub fn inject_proxy_env(servers: &mut [McpServerConfig], endpoint: &str) {
+    for s in servers.iter_mut() {
+        let Some(env) = stdio_env_mut(s) else { continue; };
+        for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            env.entry(k.to_string()).or_insert_with(|| endpoint.to_string());
+        }
+        for k in ["NO_PROXY", "no_proxy"] {
+            env.entry(k.to_string()).or_insert_with(|| "localhost,127.0.0.1,::1".to_string());
+        }
+    }
+}
+```
+Add `stdio_env`/`stdio_env_mut`/`stdio_server_for_test` accessors matching the real config shape.
+
+Then in `src/app.rs` after `load_mcp_servers_ready(...)` resolves (near `:821`/`:949`), before clients are created:
+```rust
+        if let Some(ep) = setup.egress_endpoint.as_deref() {
+            crate::tools::mcp::config::inject_proxy_env(&mut mcp_servers, ep);
+        }
+```
+
+- [ ] **Step 4: Run to verify it passes**
+
+Run: `cargo test -p ironclaw tools::mcp::config::tests::inject_proxy_env`
+Expected: PASS.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/tools/mcp/config.rs src/app.rs
+git commit -m "feat(egress): route MCP servers (playwright etc.) through the allow-list proxy"
+```
+
+---
+
+### Task 15: Route builtin `http`/`web_fetch` through the proxy
+
+**Files:**
+- Modify: `src/tools/builtin/http.rs:231` (the `Client::builder()`), plus the tool struct to hold an optional proxy endpoint.
+- Modify: `src/tools/registry.rs` — construct the http tool with the endpoint from `egress_controller.endpoint()`.
+
+**Interfaces:**
+- Consumes: `EgressController::endpoint()`.
+- Produces: the http client is built with `.proxy(reqwest::Proxy::all(endpoint)?)` + loopback no-proxy when an endpoint is set; unchanged when `None`.
+
+- [ ] **Step 1: Write the failing test**
+
+In `src/tools/builtin/http.rs` `mod tests`:
+```rust
+#[test]
+fn client_builder_uses_proxy_when_endpoint_set() {
+    // build_http_client is the extracted pure builder (Step 3).
+    let with = build_http_client(Some("http://172.21.0.1:39900")).expect("client");
+    // reqwest doesn't expose the proxy for assertion; assert construction
+    // succeeds and that a None endpoint also builds (no panic / no proxy).
+    let _without = build_http_client(None).expect("client");
+    let _ = with;
+}
+```
+> reqwest hides proxy config, so the unit test asserts both branches *build*. The real allow/deny behavior is covered by the Task 12 integration test (a `browser_navigate`/http call to a denied host → 403). If deeper unit coverage is wanted, wrap `reqwest::Proxy` construction in a small `proxy_for(endpoint) -> Option<Proxy>` and test that `Some`/`None` are returned appropriately.
+
+- [ ] **Step 2: Run to verify it fails**
+
+Run: `cargo test -p ironclaw tools::builtin::http::tests::client_builder_uses_proxy_when_endpoint_set`
+Expected: FAIL — `build_http_client` undefined.
+
+- [ ] **Step 3: Extract the builder + add the proxy**
+
+Refactor the `Client::builder()` site (`http.rs:231`) into:
+```rust
+/// Build the outbound HTTP client, routing through the egress allow-list proxy
+/// when an endpoint is configured. Loopback bypasses the proxy.
+fn build_http_client(egress_endpoint: Option<&str>) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder();
+    // ... preserve existing builder config (timeouts, resolve_to_addrs, etc.) ...
+    if let Some(ep) = egress_endpoint {
+        builder = builder
+            .proxy(reqwest::Proxy::all(ep)?)
+            .no_proxy(); // then re-add explicit NO_PROXY handling for loopback if needed
+    }
+    builder.build()
+}
+```
+> **Care:** the existing client uses `resolve_to_addrs` for DNS-rebinding protection. With an HTTP proxy, the proxy resolves DNS, so `resolve_to_addrs` may not apply to proxied requests — verify the anti-rebinding property still holds (the proxy's allow-list is the control for proxied traffic; `resolve_to_addrs` still guards any non-proxied/loopback path). Keep both; document the interaction in a comment.
+
+Thread the endpoint: store `egress_endpoint: Option<String>` on the http tool struct, set from `registry.rs` where the tool is registered (`registry.rs:480-486`), reading `self.egress_controller.as_ref().map(|c| c.endpoint().to_string())`. Do the same for any `WebFetchTool` in the same file (`grep -n "struct .*Fetch\|web_fetch" src/tools/builtin/http.rs`).
+
+- [ ] **Step 4: Run to verify it passes + build**
+
+Run: `cargo test -p ironclaw tools::builtin::http:: && cargo build -p ironclaw`
+Expected: PASS + clean build.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/tools/builtin/http.rs src/tools/registry.rs
+git commit -m "feat(egress): route builtin http/web_fetch through the allow-list proxy"
+```
+
+---
+
 ## Self-Review
 
 **Spec coverage:**
@@ -1151,7 +1304,9 @@ git commit -m "refactor(sandbox): retire orphaned SandboxManager runtime superse
 - §6 Phase 1 exit criteria → Task 12 integration test. ✓
 - §7 fail-closed (proxy down ⇒ internal net blocks all) → Task 8 Step 3 error branch. ✓
 - §10 retirement/cleanup → Task 13 (also satisfies the user's "clean up dead code"). ✓
+- §5.6 Tier A host egress (MCP + http/web_fetch through the proxy) → Tasks 14–15. Closes the playwright vector. ✓
 - Task 1 validation spike de-risks the one unknown (§12) before build. ✓
+- Phase 1.5 (Tier B nftables floor) is a separate plan — not in this document. Its exit criteria live in the design doc §6.
 
 **Placeholder scan:** the two `> Note` blocks (Task 9 `ToolOutput`/`JobContext` constructors, Task 10 `ApprovalContext` construction) direct the engineer to grep the real signatures rather than trusting mine — that's verification guidance, not a placeholder, because the exact constructor names must be read from source at implementation time. Task 12's integration body is an outline because it depends on the repo's existing Docker test harness, which the implementer must mirror; the assertions are fully specified.
 
