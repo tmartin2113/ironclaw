@@ -1229,10 +1229,7 @@ impl Tool for McpToolWrapper {
         self.approval_requirement(self.trusted_local)
     }
 
-    fn autonomous_approval_requirement(
-        &self,
-        _params: &serde_json::Value,
-    ) -> ApprovalRequirement {
+    fn autonomous_approval_requirement(&self, _params: &serde_json::Value) -> ApprovalRequirement {
         // Autonomous blocking uses the UNCAPPED name floor: in the
         // sandboxed-autonomous branch of `ApprovalContext::is_blocked`,
         // `Always` requires explicit allowlist membership while
@@ -1374,7 +1371,8 @@ mod tests {
         let name = crate::tools::tool::Tool::name(&w);
 
         // Sandboxed, NOT allow-listed → blocked (allowlist gate holds).
-        let ctx_empty = ApprovalContext::autonomous_with_tools_sandboxed(Vec::<String>::new(), true);
+        let ctx_empty =
+            ApprovalContext::autonomous_with_tools_sandboxed(Vec::<String>::new(), true);
         assert!(
             ctx_empty.is_blocked(name, req, host_effect),
             "local trusted exec tool must be blocked in-sandbox unless allow-listed"

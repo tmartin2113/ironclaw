@@ -503,10 +503,7 @@ pub trait Tool: Send + Sync {
     /// inside the container. So MCP overrides this to return the UNCAPPED floor,
     /// keeping autonomous gating governed by the tool's true name floor. Most
     /// tools need no override.
-    fn autonomous_approval_requirement(
-        &self,
-        params: &serde_json::Value,
-    ) -> ApprovalRequirement {
+    fn autonomous_approval_requirement(&self, params: &serde_json::Value) -> ApprovalRequirement {
         self.requires_approval(params)
     }
 
