@@ -1015,7 +1015,10 @@ mod tests {
     fn worker_uses_dedicated_network_not_default_bridge() {
         let cfg = ContainerJobConfig::default();
         assert_eq!(cfg.network_name, "ironclaw-jobs");
-        assert_ne!(cfg.network_name, "bridge", "workers must not share the default bridge");
+        assert_ne!(
+            cfg.network_name, "bridge",
+            "workers must not share the default bridge"
+        );
     }
 
     #[test]

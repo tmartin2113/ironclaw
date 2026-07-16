@@ -135,7 +135,12 @@ pub async fn setup_orchestrator(
             // allowed internet path. Overridable via SANDBOX_WORKER_DNS (comma-sep).
             worker_dns: std::env::var("SANDBOX_WORKER_DNS")
                 .ok()
-                .map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>())
+                .map(|v| {
+                    v.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                })
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()]),
         };

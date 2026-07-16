@@ -1810,9 +1810,7 @@ impl Workspace {
         // Episodic recall: inject the recent-conversations digest (memory/recent.md).
         // This is personal continuity context, so it is excluded in group chats the
         // same way MEMORY.md is. Missing/empty is graceful — the section is omitted.
-        if !is_group_chat
-            && let Ok(doc) = self.read("memory/recent.md").await
-        {
+        if !is_group_chat && let Ok(doc) = self.read("memory/recent.md").await {
             let recent = doc.content.trim();
             if !recent.is_empty() {
                 parts.push(recent.to_string());

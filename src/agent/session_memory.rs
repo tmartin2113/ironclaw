@@ -249,7 +249,12 @@ impl SessionSummarizer {
         );
         let user = ChatMessage::user(convo);
         let raw = self.complete(vec![sys, user]).await?;
-        Ok(parse_summary_json(&raw, conversation_id, channel, timestamp))
+        Ok(parse_summary_json(
+            &raw,
+            conversation_id,
+            channel,
+            timestamp,
+        ))
     }
 
     /// Run the messages through the LLM (mirrors `ContextCompactor::generate_summary`).
@@ -516,7 +521,10 @@ mod tests {
     }
 
     #[cfg(feature = "libsql")]
-    async fn test_workspace() -> (std::sync::Arc<crate::workspace::Workspace>, tempfile::TempDir) {
+    async fn test_workspace() -> (
+        std::sync::Arc<crate::workspace::Workspace>,
+        tempfile::TempDir,
+    ) {
         use crate::db::libsql::LibSqlBackend;
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let db_path = temp_dir.path().join("session_memory_test.db");
@@ -545,7 +553,10 @@ mod tests {
 
         let stem = format!("{}-conv9", ts.format("%Y-%m-%d"));
         let file = mem.workspace_read(&sessions_path(&stem)).await;
-        assert!(file.contains("title: T"), "session file has frontmatter title");
+        assert!(
+            file.contains("title: T"),
+            "session file has frontmatter title"
+        );
         let recent = mem.workspace_read(RECENT_PATH).await;
         assert!(recent.contains("— T"), "recent.md has the digest entry");
 
@@ -615,9 +626,7 @@ mod tests {
     #[tokio::test]
     async fn store_skips_trivial_conversation() {
         let (ws, _dir) = test_workspace().await;
-        let llm = std::sync::Arc::new(crate::testing::StubLlm::new(
-            r#"{"title":"T","gist":"g"}"#,
-        ));
+        let llm = std::sync::Arc::new(crate::testing::StubLlm::new(r#"{"title":"T","gist":"g"}"#));
         let mem = SessionMemory::new(llm, ws);
         let ts = chrono::Utc::now();
         // Only empty user turns -> skip; no file written.

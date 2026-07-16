@@ -676,17 +676,21 @@ struct SlackTranscriptionPreview {
 /// `status: "processing"` with no preview yet, in which case this returns
 /// `None` and the caller leaves the text empty (unchanged behavior).
 fn slack_files_transcript(files: &Option<Vec<SlackFile>>) -> Option<String> {
-    files.as_deref().unwrap_or_default().iter().find_map(|file| {
-        let content = file
-            .transcription
-            .as_ref()?
-            .preview
-            .as_ref()?
-            .content
-            .as_deref()?
-            .trim();
-        (!content.is_empty()).then(|| content.to_string())
-    })
+    files
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .find_map(|file| {
+            let content = file
+                .transcription
+                .as_ref()?
+                .preview
+                .as_ref()?
+                .content
+                .as_deref()?
+                .trim();
+            (!content.is_empty()).then(|| content.to_string())
+        })
 }
 
 #[cfg(test)]

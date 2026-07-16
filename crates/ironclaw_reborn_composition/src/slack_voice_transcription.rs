@@ -66,9 +66,7 @@ pub(crate) async fn apply_transcription(
     attachments: &mut [IncomingAttachment],
     content: &mut String,
 ) {
-    let has_audio = attachments
-        .iter()
-        .any(|a| a.kind == AttachmentKind::Audio);
+    let has_audio = attachments.iter().any(|a| a.kind == AttachmentKind::Audio);
 
     if let Some(mw) = mw {
         mw.process(attachments, content).await;
@@ -83,9 +81,7 @@ pub(crate) async fn apply_transcription(
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use ironclaw_llm::transcription::{
-        AudioFormat, TranscriptionError, TranscriptionProvider,
-    };
+    use ironclaw_llm::transcription::{AudioFormat, TranscriptionError, TranscriptionProvider};
 
     /// Minimal transcription provider that returns a fixed string, mirroring
     /// the `MockProvider` shape used in `ironclaw_llm::transcription` tests.

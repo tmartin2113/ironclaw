@@ -601,8 +601,7 @@ impl Agent {
         // The setter takes `&self`, so it works on the already-shared `Arc`.
         if let Some(ws) = deps.workspace.clone() {
             let llm = deps.cheap_llm.clone().unwrap_or_else(|| deps.llm.clone());
-            let memory =
-                Arc::new(crate::agent::session_memory::SessionMemory::new(llm, ws));
+            let memory = Arc::new(crate::agent::session_memory::SessionMemory::new(llm, ws));
             session_manager.set_session_memory(memory.clone());
 
             // Startup backstop sweep: summarize any recently-ended conversation
