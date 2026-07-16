@@ -139,10 +139,9 @@ pub(crate) fn supervisor_poll_outcome(
             }
             // Reported success, or reached Stopped without an explicit report
             // (only complete_job/stop_job set Stopped) → completed.
-            _ => SupervisorOutcome::Finish(
-                JobState::Completed,
-                "container job finished".to_string(),
-            ),
+            _ => {
+                SupervisorOutcome::Finish(JobState::Completed, "container job finished".to_string())
+            }
         },
         Some(ContainerState::Failed) => {
             SupervisorOutcome::Finish(JobState::Failed, "container job failed".to_string())
@@ -707,10 +706,7 @@ impl Scheduler {
         // LLM round-trips proxied through the orchestrator. The host `job_timeout`
         // default (30s) would reap a healthy job mid-work, so apply a generous
         // floor for the container path — the net still bounds a truly stuck job.
-        let job_timeout = self
-            .config
-            .job_timeout
-            .max(Duration::from_secs(600));
+        let job_timeout = self.config.job_timeout.max(Duration::from_secs(600));
         let (tx, mut rx) = mpsc::channel::<WorkerMessage>(16);
 
         let handle = tokio::spawn(async move {
@@ -1020,8 +1016,12 @@ impl Scheduler {
 
         // Scheduler-specific approval check
         let requirement = tool.requires_approval(&normalized_params);
-        let blocked =
-            ApprovalContext::is_blocked_or_default(&approval_context, tool_name, requirement);
+        let blocked = ApprovalContext::is_blocked_or_default(
+            &approval_context,
+            tool_name,
+            requirement,
+            tool.is_host_effect(),
+        );
         if blocked {
             return Err(autonomous_unavailable_error(tool_name, &job_ctx.user_id).into());
         }
@@ -1246,8 +1246,7 @@ mod tests {
             matches!(at_deadline, SupervisorOutcome::Finish(JobState::Failed, _)),
             "expected Failed reap at the deadline, got {at_deadline:?}"
         );
-        let past_deadline =
-            supervisor_poll_outcome(None, None, Duration::from_secs(120), timeout);
+        let past_deadline = supervisor_poll_outcome(None, None, Duration::from_secs(120), timeout);
         assert!(
             matches!(
                 past_deadline,

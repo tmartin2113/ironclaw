@@ -1506,6 +1506,7 @@ impl TestRigBuilder {
             skill_registry: components.skill_registry,
             skill_catalog: components.skill_catalog,
             skills_config: components.config.skills.clone(),
+            container_job_manager: None,
             hooks: components.hooks,
             auth_manager: None,
             cost_guard: components.cost_guard,

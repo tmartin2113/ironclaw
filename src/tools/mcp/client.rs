@@ -1033,12 +1033,47 @@ fn tokenize_tool_name(name: &str) -> Vec<String> {
 fn mcp_name_approval_floor(name: &str) -> ApprovalRequirement {
     // Arbitrary code / irreversible destruction → always needs explicit approval.
     const ALWAYS: &[&str] = &[
-        "exec", "shell", "eval", "spawn", "mkfs", "destroy", "wipe", "purge", "truncate",
+        "exec", "execute", "shell", "eval", "spawn", "mkfs", "destroy", "wipe", "purge", "truncate",
     ];
-    // Destructive / mutating verbs → at least gated (never silently `Never`).
+    // Destructive / mutating / outbound / financial verbs → at least gated
+    // (never silently `Never`). Outbound and financial verbs matter for the
+    // autonomous path: a false-hinted `send`/`transfer` tool at `Never` would
+    // run with no human in the loop. (07-15 register)
     const UNLESS: &[&str] = &[
-        "delete", "remove", "rm", "unlink", "drop", "erase", "kill", "terminate", "overwrite",
-        "write", "update", "patch", "put", "revoke", "disable", "uninstall", "reset", "rename",
+        "delete",
+        "remove",
+        "rm",
+        "unlink",
+        "drop",
+        "erase",
+        "kill",
+        "terminate",
+        "overwrite",
+        "write",
+        "update",
+        "patch",
+        "put",
+        "revoke",
+        "disable",
+        "uninstall",
+        "reset",
+        "rename",
+        "send",
+        "transfer",
+        "post",
+        "sign",
+        "approve",
+        "cancel",
+        "close",
+        "pay",
+        "buy",
+        "sell",
+        "trade",
+        "publish",
+        "submit",
+        "upload",
+        "deploy",
+        "grant",
     ];
     let tokens = tokenize_tool_name(name);
     if tokens.iter().any(|w| ALWAYS.contains(&w.as_str())) {
@@ -1133,6 +1168,16 @@ impl Tool for McpToolWrapper {
         };
         stricter_approval(hint, mcp_name_approval_floor(&self.tool.name))
     }
+
+    fn is_host_effect(&self) -> bool {
+        // MCP servers run on the HOST as children of the agent process and
+        // their effects are server-controlled: neither the tool name nor the
+        // server-supplied hints are trustworthy evidence of safety, so every
+        // MCP tool is host-effect for uncontained-autonomous gating. A
+        // benign-named mutating tool (`trade`, `book`, `send`) previously
+        // floored to Never and ran autonomously ungated. (07-15 register)
+        true
+    }
 }
 
 /// Remove top-level keys whose value is JSON null from an object.
@@ -1211,6 +1256,71 @@ mod tests {
                 w.requires_approval(&serde_json::json!({})),
                 ApprovalRequirement::Never,
                 "benign tool {name} should not be gated"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_outbound_financial_verbs_floor_above_never() {
+        // 07-15 register: outbound/financial verbs were missing from the name
+        // floor — a false-hinted `send_email`/`transfer_funds` tool floored to
+        // Never and ran silently (and autonomously). Must stay at least gated.
+        for name in [
+            "send_email",
+            "transfer_funds",
+            "post_message",
+            "sign_transaction",
+            "approve_request",
+            "cancel_subscription",
+            "close_account",
+            "pay_invoice",
+            "buy_asset",
+            "sell_shares",
+            "trade_now",
+            "publish_site",
+            "submit_form",
+            "upload_file",
+            "deploy_app",
+            "grant_access",
+        ] {
+            let w = approval_test_wrapper(name, false);
+            assert_eq!(
+                w.requires_approval(&serde_json::json!({})),
+                ApprovalRequirement::UnlessAutoApproved,
+                "outbound/mutating-named tool {name} must not floor to Never"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_tools_are_host_effect() {
+        // MCP servers run on the HOST as children of the agent process and
+        // their effects are server-controlled — every MCP tool is host-effect
+        // for uncontained-autonomous gating, regardless of name or hint.
+        let w = approval_test_wrapper("get_weather", false);
+        assert!(w.is_host_effect());
+    }
+
+    #[test]
+    fn mcp_execute_named_tool_requires_always() {
+        // `execute` is the same class as `exec` and must need explicit approval.
+        let w = approval_test_wrapper("execute_query", false);
+        assert_eq!(
+            w.requires_approval(&serde_json::json!({})),
+            ApprovalRequirement::Always
+        );
+    }
+
+    #[test]
+    fn mcp_new_verbs_do_not_over_escalate_reads() {
+        // Token matching keeps benign reads frictionless: plural/participle
+        // forms are different tokens (`posts` != `post`, `closed` != `close`).
+        for name in ["get_posts", "list_closed_issues", "fetch_transactions"] {
+            let w = approval_test_wrapper(name, false);
+            assert_eq!(
+                w.requires_approval(&serde_json::json!({})),
+                ApprovalRequirement::Never,
+                "benign read {name} should stay Never"
             );
         }
     }

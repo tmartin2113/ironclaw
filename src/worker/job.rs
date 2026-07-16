@@ -547,15 +547,20 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
         let requirement = tool.requires_approval(&normalized_params);
 
         // Check job-level approval context (if set by tools like the builder)
+        let host_effect = tool.is_host_effect();
         let job_level_blocked = job_ctx
             .approval_context
             .as_ref()
-            .map(|ctx| ctx.is_blocked(tool_name, requirement))
+            .map(|ctx| ctx.is_blocked(tool_name, requirement, host_effect))
             .unwrap_or(false);
 
         // Check worker-level approval context (set by scheduler for autonomous jobs)
-        let worker_level_blocked =
-            ApprovalContext::is_blocked_or_default(&deps.approval_context, tool_name, requirement);
+        let worker_level_blocked = ApprovalContext::is_blocked_or_default(
+            &deps.approval_context,
+            tool_name,
+            requirement,
+            host_effect,
+        );
 
         // Tool is blocked if EITHER level blocks it (additive/intersection semantics)
         // This maintains defense in depth: job-level cannot bypass worker-level restrictions

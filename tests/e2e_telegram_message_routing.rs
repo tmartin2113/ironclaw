@@ -193,6 +193,7 @@ mod tests {
             skill_registry: components.skill_registry.clone(),
             skill_catalog: components.skill_catalog.clone(),
             skills_config: components.config.skills.clone(),
+            container_job_manager: None,
             hooks: components.hooks.clone(),
             auth_manager: None,
             cost_guard: components.cost_guard.clone(),

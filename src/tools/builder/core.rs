@@ -881,7 +881,7 @@ Create alongside the .wasm file to grant capabilities:
 
         // Check approval before executing (bypasses worker check, so we do it here)
         let requirement = tool.requires_approval(&normalized_params);
-        check_approval_in_context(&ctx, tool_name, requirement)?;
+        check_approval_in_context(&ctx, tool_name, requirement, tool.is_host_effect())?;
 
         tool.execute(normalized_params, &ctx).await
     }
