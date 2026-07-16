@@ -1014,8 +1014,10 @@ impl Scheduler {
 
         let normalized_params = prepare_tool_params(tool.as_ref(), &params);
 
-        // Scheduler-specific approval check
-        let requirement = tool.requires_approval(&normalized_params);
+        // Scheduler-specific approval check. Uses the uncapped floor so the MCP
+        // local-trust interactive cap can't bypass the sandbox allowlist gate.
+        // (audit 2026-07-16 finding 🟡-1)
+        let requirement = tool.autonomous_approval_requirement(&normalized_params);
         let blocked = ApprovalContext::is_blocked_or_default(
             &approval_context,
             tool_name,

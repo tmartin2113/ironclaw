@@ -1127,6 +1127,32 @@ struct McpToolWrapper {
     trusted_local: bool,
 }
 
+impl McpToolWrapper {
+    /// Compute the approval requirement from the server-supplied destructive
+    /// hint and the name-derived floor.
+    ///
+    /// The server hint can only RAISE the requirement, never lower the
+    /// name floor — an untrusted MCP server must not downgrade a destructive
+    /// tool below the approval gate. (H2) When `apply_local_trust_cap` is set
+    /// (interactive path on a local-trusted server), the hard `Always` tier is
+    /// capped to `UnlessAutoApproved`; the autonomous path passes `false` so the
+    /// true floor governs the container allowlist gate.
+    fn approval_requirement(&self, apply_local_trust_cap: bool) -> ApprovalRequirement {
+        let hint = if self.tool.requires_approval() {
+            ApprovalRequirement::UnlessAutoApproved
+        } else {
+            ApprovalRequirement::Never
+        };
+        let floor = mcp_name_approval_floor(&self.tool.name);
+        let floor = if apply_local_trust_cap {
+            cap_at_unless_auto_approved(floor)
+        } else {
+            floor
+        };
+        stricter_approval(hint, floor)
+    }
+}
+
 #[async_trait]
 impl Tool for McpToolWrapper {
     fn name(&self) -> &str {
@@ -1187,14 +1213,6 @@ impl Tool for McpToolWrapper {
     }
 
     fn requires_approval(&self, _params: &serde_json::Value) -> ApprovalRequirement {
-        // The server-supplied destructive hint can only RAISE the requirement,
-        // never lower the name-derived floor — an untrusted MCP server must not
-        // be able to downgrade a destructive tool below the approval gate. (H2)
-        let hint = if self.tool.requires_approval() {
-            ApprovalRequirement::UnlessAutoApproved
-        } else {
-            ApprovalRequirement::Never
-        };
         // The name floor's hard `Always` tier exists to stop an untrusted
         // (typically remote) server from lying about a destructive tool to get
         // silent execution. For a local, trusted-by-installation server that
@@ -1205,13 +1223,24 @@ impl Tool for McpToolWrapper {
         // local servers we cap the floor at `UnlessAutoApproved`: still gated
         // (audited, and prompted on interactive channels) but auto-approvable,
         // never a hard block. Remote servers keep the full floor. (Option A)
-        let floor = mcp_name_approval_floor(&self.tool.name);
-        let floor = if self.trusted_local {
-            cap_at_unless_auto_approved(floor)
-        } else {
-            floor
-        };
-        stricter_approval(hint, floor)
+        //
+        // This cap is INTERACTIVE-only. The autonomous allowlist gate must NOT
+        // see it — see `autonomous_approval_requirement` below.
+        self.approval_requirement(self.trusted_local)
+    }
+
+    fn autonomous_approval_requirement(
+        &self,
+        _params: &serde_json::Value,
+    ) -> ApprovalRequirement {
+        // Autonomous blocking uses the UNCAPPED name floor: in the
+        // sandboxed-autonomous branch of `ApprovalContext::is_blocked`,
+        // `Always` requires explicit allowlist membership while
+        // `UnlessAutoApproved` runs without it. Applying the local-trust cap
+        // here would let a local-trusted destructive-named MCP tool escape the
+        // container's allowlist gate. So we ignore `trusted_local` and keep the
+        // true floor. (audit 2026-07-16 finding 🟡-1)
+        self.approval_requirement(false)
     }
 
     fn is_host_effect(&self) -> bool {
@@ -1311,6 +1340,58 @@ mod tests {
         assert!(
             !crate::tools::permissions::tool_permission_locked(&w),
             "local sandbox exec tool must not be permission-locked"
+        );
+    }
+
+    #[test]
+    fn mcp_local_trust_cap_is_interactive_only_not_autonomous() {
+        // The local-trust cap must NOT leak into the autonomous requirement:
+        // interactive `requires_approval` is capped to UnlessAutoApproved, but
+        // `autonomous_approval_requirement` keeps the uncapped `Always` floor so
+        // the container allowlist gate still applies. (audit 2026-07-16 🟡-1)
+        let w = approval_test_wrapper_local("msbsandbox_run_shell", false);
+        assert_eq!(
+            w.requires_approval(&serde_json::json!({})),
+            ApprovalRequirement::UnlessAutoApproved,
+            "interactive path stays capped"
+        );
+        assert_eq!(
+            w.autonomous_approval_requirement(&serde_json::json!({})),
+            ApprovalRequirement::Always,
+            "autonomous path must see the UNCAPPED Always floor"
+        );
+    }
+
+    #[test]
+    fn mcp_local_trusted_exec_still_allowlist_gated_in_sandbox() {
+        // Caller-level: feed the autonomous requirement into is_blocked. A local
+        // trusted destructive-exec MCP tool must still require explicit allowlist
+        // membership inside the sandbox — the cap must not let it run ungated.
+        use crate::tools::ApprovalContext;
+        let w = approval_test_wrapper_local("msbsandbox_run_shell", false);
+        let req = w.autonomous_approval_requirement(&serde_json::json!({}));
+        let host_effect = w.is_host_effect();
+        let name = crate::tools::tool::Tool::name(&w);
+
+        // Sandboxed, NOT allow-listed → blocked (allowlist gate holds).
+        let ctx_empty = ApprovalContext::autonomous_with_tools_sandboxed(Vec::<String>::new(), true);
+        assert!(
+            ctx_empty.is_blocked(name, req, host_effect),
+            "local trusted exec tool must be blocked in-sandbox unless allow-listed"
+        );
+        // Sandboxed AND allow-listed → allowed (explicit grant).
+        let ctx_allowed =
+            ApprovalContext::autonomous_with_tools_sandboxed(vec![name.to_string()], true);
+        assert!(
+            !ctx_allowed.is_blocked(name, req, host_effect),
+            "explicitly allow-listed tool runs in-sandbox"
+        );
+        // Guard against regression: had we (wrongly) used the capped interactive
+        // requirement, the empty-allowlist sandbox would have let it run.
+        let capped = w.requires_approval(&serde_json::json!({}));
+        assert!(
+            !ctx_empty.is_blocked(name, capped, host_effect),
+            "sanity: the capped requirement is what would have bypassed the gate"
         );
     }
 

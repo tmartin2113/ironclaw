@@ -487,6 +487,29 @@ pub trait Tool: Send + Sync {
         ApprovalRequirement::Never
     }
 
+    /// The approval requirement used for AUTONOMOUS (no-human) blocking
+    /// decisions in [`ApprovalContext::is_blocked`].
+    ///
+    /// Defaults to [`Self::requires_approval`]. It exists as a distinct hook so
+    /// an *interactive-only* trust relaxation cannot leak into the autonomous
+    /// allowlist gate. Concretely: `McpToolWrapper` caps a local-trusted
+    /// server's name-derived `Always` floor down to `UnlessAutoApproved` in
+    /// `requires_approval` (so a hardware-isolated tool like msb's `run_shell`
+    /// is auto-approvable on non-interactive channels where `Always` fails
+    /// closed) — but in the sandboxed-autonomous branch of `is_blocked`,
+    /// `UnlessAutoApproved` runs *without* an allowlist check while `Always`
+    /// requires explicit allowlist membership. If the cap were visible here it
+    /// would silently remove that allowlist requirement for the capped tool
+    /// inside the container. So MCP overrides this to return the UNCAPPED floor,
+    /// keeping autonomous gating governed by the tool's true name floor. Most
+    /// tools need no override.
+    fn autonomous_approval_requirement(
+        &self,
+        params: &serde_json::Value,
+    ) -> ApprovalRequirement {
+        self.requires_approval(params)
+    }
+
     /// Whether this tool can reach the host (filesystem, code execution, or
     /// network exfiltration of in-context data) and therefore must not run in
     /// an UNCONTAINED autonomous thread — see `ApprovalContext::is_blocked`.

@@ -543,8 +543,11 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
         // Fetch job context early for approval checking and other needs
         let mut job_ctx = deps.context_manager.get_context(job_id).await?;
 
-        // Check approval: additive semantics - BOTH job-level AND worker-level must approve
-        let requirement = tool.requires_approval(&normalized_params);
+        // Check approval: additive semantics - BOTH job-level AND worker-level must approve.
+        // Autonomous gating uses the uncapped floor so an interactive-only trust
+        // relaxation (MCP local-trust cap) can't slip a tool past the sandbox
+        // allowlist gate. (audit 2026-07-16 finding 🟡-1)
+        let requirement = tool.autonomous_approval_requirement(&normalized_params);
 
         // Check job-level approval context (if set by tools like the builder)
         let host_effect = tool.is_host_effect();
