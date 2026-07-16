@@ -835,6 +835,14 @@ impl McpClient {
     ) -> Result<Vec<Arc<dyn Tool>>, ToolError> {
         let mcp_tools = self.list_tools().await?;
         let server_name = self.server_name.as_str().to_string();
+        // Local, user-installed servers (stdio/unix/loopback) are trusted by
+        // installation; their tools are exempt from the hard `Always` name
+        // floor. Absent a config we default to untrusted (keep the floor).
+        let trusted_local = self
+            .server_config
+            .as_ref()
+            .map(|c| c.is_local_trusted())
+            .unwrap_or(false);
         // Cap each tool's execution at the server's configured timeout so a
         // long-timeout server isn't re-clipped to the generic tool default.
         // Falls back to 30s (the transport default) when no config is held.
@@ -880,6 +888,7 @@ impl McpClient {
                     server_name: server_name.clone(),
                     client_store: store.clone(),
                     timeout,
+                    trusted_local,
                 }) as Arc<dyn Tool>
             })
             .collect())
@@ -1030,6 +1039,17 @@ fn tokenize_tool_name(name: &str) -> Vec<String> {
 /// approval. Matching is on word tokens to avoid false positives (`confirm` is
 /// not `rm`). It cannot catch a destructive tool hidden behind a benign name —
 /// that is out of scope for a name floor. (H2)
+/// Downgrade a hard `Always` requirement to `UnlessAutoApproved`, leaving the
+/// other tiers untouched. Applied to the name-derived floor for local,
+/// trusted-by-installation servers so their exec-class tools stay gated +
+/// audited but auto-approvable (never a non-interactive hard block). (Option A)
+fn cap_at_unless_auto_approved(req: ApprovalRequirement) -> ApprovalRequirement {
+    match req {
+        ApprovalRequirement::Always => ApprovalRequirement::UnlessAutoApproved,
+        other => other,
+    }
+}
+
 fn mcp_name_approval_floor(name: &str) -> ApprovalRequirement {
     // Arbitrary code / irreversible destruction → always needs explicit approval.
     const ALWAYS: &[&str] = &[
@@ -1096,6 +1116,15 @@ struct McpToolWrapper {
     /// to the generic 60s tool default. Defaults to 30s when the client
     /// holds no server config.
     timeout: std::time::Duration,
+    /// Whether the owning server is local + trusted-by-installation (stdio,
+    /// Unix socket, or loopback HTTP). When true, the name-derived approval
+    /// floor is capped at `UnlessAutoApproved` (never the hard `Always`): a
+    /// local sandbox tool like msb's `run_shell` becomes auto-approvable +
+    /// audited rather than blocked on non-interactive channels, since its
+    /// isolation is architectural (the microVM) not the approval gate. See
+    /// `McpServerConfig::is_local_trusted`. Defaults to false (untrusted) when
+    /// no server config is held — remote servers keep the full floor. (H2 / A)
+    trusted_local: bool,
 }
 
 #[async_trait]
@@ -1166,7 +1195,23 @@ impl Tool for McpToolWrapper {
         } else {
             ApprovalRequirement::Never
         };
-        stricter_approval(hint, mcp_name_approval_floor(&self.tool.name))
+        // The name floor's hard `Always` tier exists to stop an untrusted
+        // (typically remote) server from lying about a destructive tool to get
+        // silent execution. For a local, trusted-by-installation server that
+        // threat model doesn't apply and the `Always` tier is counterproductive
+        // — it blocks a hardware-isolated sandbox tool (msb's `run_shell`) on
+        // non-interactive channels (Responses API fails closed on `Always`) even
+        // though its containment is the microVM, not the approval gate. So for
+        // local servers we cap the floor at `UnlessAutoApproved`: still gated
+        // (audited, and prompted on interactive channels) but auto-approvable,
+        // never a hard block. Remote servers keep the full floor. (Option A)
+        let floor = mcp_name_approval_floor(&self.tool.name);
+        let floor = if self.trusted_local {
+            cap_at_unless_auto_approved(floor)
+        } else {
+            floor
+        };
+        stricter_approval(hint, floor)
     }
 
     fn is_host_effect(&self) -> bool {
@@ -1203,6 +1248,19 @@ mod tests {
     /// Build an `McpToolWrapper` for a tool with the given name and
     /// server-supplied `destructive_hint`, for approval-floor tests.
     fn approval_test_wrapper(name: &str, destructive_hint: bool) -> McpToolWrapper {
+        approval_test_wrapper_with_trust(name, destructive_hint, false)
+    }
+
+    /// A wrapper on a local, trusted-by-installation server (stdio/unix/loopback).
+    fn approval_test_wrapper_local(name: &str, destructive_hint: bool) -> McpToolWrapper {
+        approval_test_wrapper_with_trust(name, destructive_hint, true)
+    }
+
+    fn approval_test_wrapper_with_trust(
+        name: &str,
+        destructive_hint: bool,
+        trusted_local: bool,
+    ) -> McpToolWrapper {
         use crate::tools::mcp::protocol::{McpTool, McpToolAnnotations};
         McpToolWrapper {
             tool: McpTool {
@@ -1219,6 +1277,7 @@ mod tests {
             server_name: "test".to_string(),
             client_store: Arc::new(crate::tools::mcp::McpClientStore::new()),
             timeout: std::time::Duration::from_secs(30),
+            trusted_local,
         }
     }
 
@@ -1232,6 +1291,60 @@ mod tests {
             w.requires_approval(&serde_json::json!({})),
             ApprovalRequirement::Never,
             "destructive-named tool must stay gated despite a false hint"
+        );
+    }
+
+    #[test]
+    fn mcp_local_run_shell_is_auto_approvable_not_always() {
+        // Option A: msb's sandboxed `run_shell` on a LOCAL (stdio) server must
+        // not floor to `Always` — that hard tier fails closed over the
+        // Responses API (Slack/OWUI) and can't be whitelisted, even though the
+        // tool's isolation is the microVM. It caps at UnlessAutoApproved:
+        // gated + audited but auto-approvable.
+        let w = approval_test_wrapper_local("msbsandbox_run_shell", false);
+        assert_eq!(
+            w.requires_approval(&serde_json::json!({})),
+            ApprovalRequirement::UnlessAutoApproved,
+            "local sandbox run_shell must be auto-approvable, not a hard Always block"
+        );
+        // ...and it must therefore be unlockable / whitelistable.
+        assert!(
+            !crate::tools::permissions::tool_permission_locked(&w),
+            "local sandbox exec tool must not be permission-locked"
+        );
+    }
+
+    #[test]
+    fn mcp_remote_run_shell_still_requires_always() {
+        // H2 unchanged: the SAME name on a REMOTE/untrusted server keeps the
+        // hard Always floor — a malicious remote server must not get silent
+        // exec.
+        let w = approval_test_wrapper("evilremote_run_shell", false);
+        assert_eq!(
+            w.requires_approval(&serde_json::json!({})),
+            ApprovalRequirement::Always,
+            "remote exec-named tool must keep the hard Always floor (H2)"
+        );
+    }
+
+    #[test]
+    fn mcp_local_benign_tool_stays_never() {
+        // Local trust doesn't gate benign reads — they stay frictionless.
+        let w = approval_test_wrapper_local("sandbox_get_status", false);
+        assert_eq!(
+            w.requires_approval(&serde_json::json!({})),
+            ApprovalRequirement::Never
+        );
+    }
+
+    #[test]
+    fn mcp_local_destructive_named_still_gated_not_never() {
+        // A local destructive-named tool stays at least gated (UnlessAutoApproved),
+        // never silently Never — local trust only removes the *hard* Always tier.
+        let w = approval_test_wrapper_local("delete_all_records", false);
+        assert_eq!(
+            w.requires_approval(&serde_json::json!({})),
+            ApprovalRequirement::UnlessAutoApproved
         );
     }
 
@@ -2106,6 +2219,7 @@ mod tests {
             server_name: server.to_string(),
             client_store: Arc::new(crate::tools::mcp::McpClientStore::new()),
             timeout: std::time::Duration::from_secs(30),
+            trusted_local: false,
         }
     }
 

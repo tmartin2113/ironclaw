@@ -181,6 +181,25 @@ impl McpServerConfig {
         std::time::Duration::from_secs(secs)
     }
 
+    /// Whether this server is a *local, trusted-by-installation* server: a
+    /// stdio child process or a Unix socket, or an HTTP server on loopback.
+    ///
+    /// Such a server runs on the user's own machine and was installed by the
+    /// user, so it is trusted the same way any local process is. This governs
+    /// approval policy: the [`crate::tools`] name-derived approval floor exists
+    /// to stop an *untrusted, typically remote* MCP server from lying about a
+    /// destructive tool to obtain silent execution. For a local server that
+    /// threat model does not apply — the server already has full local-process
+    /// access — so local servers are exempt from the hard `Always` floor (their
+    /// exec-class tools become auto-approvable-but-audited rather than blocked
+    /// on non-interactive channels). Remote servers keep the full floor.
+    pub fn is_local_trusted(&self) -> bool {
+        match self.effective_transport() {
+            EffectiveTransport::Stdio { .. } | EffectiveTransport::Unix { .. } => true,
+            EffectiveTransport::Http => is_localhost_url(&self.url),
+        }
+    }
+
     /// Validate the server configuration.
     pub fn validate(&self) -> Result<(), ConfigError> {
         // The server-name allowlist (non-empty, length cap, alphanumeric /
@@ -860,6 +879,21 @@ pub enum EffectiveTransport<'a> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn test_is_local_trusted() {
+        // stdio + unix = local/trusted regardless of the (empty) url
+        assert!(
+            McpServerConfig::new_stdio("msb", "msb", vec!["run".into()], HashMap::new())
+                .is_local_trusted()
+        );
+        assert!(McpServerConfig::new_unix("s", "/run/s.sock").is_local_trusted());
+        // http on loopback = trusted; remote http = not
+        let mut http = McpServerConfig::new("local", "http://127.0.0.1:3100");
+        assert!(http.is_local_trusted());
+        http.url = "https://mcp.notion.com/v1".into();
+        assert!(!http.is_local_trusted());
+    }
 
     #[test]
     fn test_is_localhost_url() {
