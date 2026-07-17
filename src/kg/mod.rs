@@ -1,0 +1,5 @@
+//! Temporal entity-relationship knowledge graph (design:
+//! docs/plans/2026-07-16-temporal-knowledge-graph-design.md).
+
+pub mod normalize;
+pub mod types;
