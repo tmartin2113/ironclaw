@@ -659,10 +659,20 @@ impl ToolRegistry {
             Arc::clone(&resolver),
         )));
         self.register_sync(Arc::new(crate::tools::builtin::KgInvalidateTool::new(
-            store, resolver,
+            Arc::clone(&store),
+            Arc::clone(&resolver),
         )));
+        self.register_sync(Arc::new(crate::tools::builtin::KgQueryTool::new(
+            Arc::clone(&store),
+            Arc::clone(&resolver),
+        )));
+        self.register_sync(Arc::new(crate::tools::builtin::KgTimelineTool::new(
+            Arc::clone(&store),
+            resolver,
+        )));
+        self.register_sync(Arc::new(crate::tools::builtin::KgStatsTool::new(store)));
 
-        tracing::debug!("Registered 2 knowledge-graph tools");
+        tracing::debug!("Registered 5 knowledge-graph tools");
     }
 
     /// Register memory tools with a fixed workspace (backward compatibility).

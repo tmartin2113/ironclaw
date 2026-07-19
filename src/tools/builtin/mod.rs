@@ -43,7 +43,7 @@ pub use job::{
     PromptQueue, SchedulerSlot,
 };
 pub use json::JsonTool;
-pub use kg::{KgAssertTool, KgInvalidateTool};
+pub use kg::{KgAssertTool, KgInvalidateTool, KgQueryTool, KgStatsTool, KgTimelineTool};
 pub use memory::{MemoryReadTool, MemorySearchTool, MemoryTreeTool, MemoryWriteTool};
 pub use message::MessageTool;
 pub use plan::PlanUpdateTool;

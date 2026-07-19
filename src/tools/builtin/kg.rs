@@ -380,3 +380,340 @@ impl Tool for KgInvalidateTool {
         Some(ToolRateLimitConfig::new(20, 200))
     }
 }
+
+// ── read path ──────────────────────────────────────────────────────
+
+impl KgToolInner {
+    /// Render a fact for tool output. Entity objects are shown by name when
+    /// resolvable (falling back to the id) so the model never has to join.
+    async fn fact_json(&self, fact: &crate::kg::store::KgFact) -> serde_json::Value {
+        let object = match &fact.object {
+            FactObject::Entity(id) => {
+                let name = self
+                    .store
+                    .get_entity(*id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|e| e.name);
+                serde_json::json!({
+                    "kind": "entity",
+                    "id": id.to_string(),
+                    "name": name,
+                })
+            }
+            FactObject::Literal(v) => serde_json::json!({ "kind": "literal", "value": v }),
+        };
+        serde_json::json!({
+            "fact_id": fact.id.to_string(),
+            "subject_id": fact.subject_id.to_string(),
+            "predicate": fact.predicate.as_str(),
+            "object": object,
+            "valid_from": fact.valid_from.map(|t| t.to_rfc3339()),
+            "valid_to": fact.valid_to.map(|t| t.to_rfc3339()),
+            "recorded_at": fact.recorded_at.to_rfc3339(),
+            "superseded_by": fact.superseded_by.map(|id| id.to_string()),
+            "current": fact.valid_to.is_none(),
+            "confidence": fact.confidence,
+            "source": fact.source.as_str(),
+        })
+    }
+}
+
+pub struct KgQueryTool {
+    inner: KgToolInner,
+}
+
+impl KgQueryTool {
+    pub fn new(store: Arc<dyn KnowledgeGraphStore>, resolver: Arc<EntityResolver>) -> Self {
+        Self {
+            inner: KgToolInner { store, resolver },
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for KgQueryTool {
+    fn name(&self) -> &str {
+        "kg_query"
+    }
+
+    fn description(&self) -> &str {
+        "Query the temporal knowledge graph for facts about an entity. \
+         Defaults to currently-true facts; pass as_of for a point-in-time \
+         view ('what was true last March') or include_expired for full \
+         history. Unknown entities return an empty result, not an error."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "entity": {
+                    "type": "string",
+                    "description": "Entity name or alias to look up."
+                },
+                "as_of": {
+                    "type": "string",
+                    "description": "Point-in-time filter: RFC3339 or partial date (YYYY[-MM[-DD]])."
+                },
+                "direction": {
+                    "type": "string",
+                    "enum": ["outgoing", "incoming", "both"],
+                    "description": "Facts where the entity is the subject (outgoing), the object (incoming), or either.",
+                    "default": "both"
+                },
+                "include_expired": {
+                    "type": "boolean",
+                    "description": "Include facts that are no longer true.",
+                    "default": false
+                }
+            },
+            "required": ["entity"]
+        })
+    }
+
+    async fn execute(
+        &self,
+        params: serde_json::Value,
+        ctx: &JobContext,
+    ) -> Result<ToolOutput, ToolError> {
+        let start = Instant::now();
+        let user_id = ctx.user_id.as_str();
+
+        let entity_name = require_str(&params, "entity")?;
+        let as_of = parse_opt_timestamp(&params, "as_of")?;
+        let include_expired = params
+            .get("include_expired")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let direction = match params
+            .get("direction")
+            .and_then(|v| v.as_str())
+            .unwrap_or("both")
+        {
+            "outgoing" => crate::kg::store::FactDirection::Outgoing,
+            "incoming" => crate::kg::store::FactDirection::Incoming,
+            "both" => crate::kg::store::FactDirection::Both,
+            other => {
+                return Err(ToolError::InvalidParameters(format!(
+                    "direction must be outgoing|incoming|both, got '{other}'"
+                )));
+            }
+        };
+
+        // Read path never creates entities.
+        let Some(entity) = self
+            .inner
+            .resolver
+            .resolve_existing(user_id, entity_name)
+            .await
+            .map_err(kg_err)?
+        else {
+            return Ok(ToolOutput::success(
+                serde_json::json!({ "entity": null, "facts": [], "count": 0 }),
+                start.elapsed(),
+            ));
+        };
+
+        let facts = self
+            .inner
+            .store
+            .facts_for_entity(user_id, entity.id, as_of, direction, include_expired)
+            .await
+            .map_err(kg_err)?;
+
+        let mut rendered = Vec::with_capacity(facts.len());
+        for fact in &facts {
+            rendered.push(self.inner.fact_json(fact).await);
+        }
+
+        Ok(ToolOutput::success(
+            serde_json::json!({
+                "entity": {
+                    "id": entity.id.to_string(),
+                    "name": entity.name,
+                    "type": entity.entity_type,
+                },
+                "facts": rendered,
+                "count": facts.len(),
+            }),
+            start.elapsed(),
+        ))
+    }
+
+    fn requires_sanitization(&self) -> bool {
+        false // Output is our own DB content.
+    }
+
+    fn rate_limit_config(&self) -> Option<ToolRateLimitConfig> {
+        Some(ToolRateLimitConfig::new(20, 200))
+    }
+}
+
+pub struct KgTimelineTool {
+    inner: KgToolInner,
+}
+
+impl KgTimelineTool {
+    pub fn new(store: Arc<dyn KnowledgeGraphStore>, resolver: Arc<EntityResolver>) -> Self {
+        Self {
+            inner: KgToolInner { store, resolver },
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for KgTimelineTool {
+    fn name(&self) -> &str {
+        "kg_timeline"
+    }
+
+    fn description(&self) -> &str {
+        "Show knowledge-graph facts in reverse-chronological order of when \
+         they were learned (newest first), optionally scoped to one entity. \
+         Includes superseded facts with their supersession links — useful for \
+         'how did X change over time'."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "entity": {
+                    "type": "string",
+                    "description": "Entity name or alias to scope to. Omit for the whole graph."
+                },
+                "limit": {
+                    "type": "number",
+                    "description": "Maximum rows to return.",
+                    "default": 50
+                }
+            },
+            "required": []
+        })
+    }
+
+    async fn execute(
+        &self,
+        params: serde_json::Value,
+        ctx: &JobContext,
+    ) -> Result<ToolOutput, ToolError> {
+        let start = Instant::now();
+        let user_id = ctx.user_id.as_str();
+
+        let limit = params
+            .get("limit")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(50)
+            .clamp(1, 500);
+
+        let entity_id = match params.get("entity").and_then(|v| v.as_str()) {
+            Some(name) => {
+                match self
+                    .inner
+                    .resolver
+                    .resolve_existing(user_id, name)
+                    .await
+                    .map_err(kg_err)?
+                {
+                    Some(entity) => Some(entity.id),
+                    None => {
+                        return Ok(ToolOutput::success(
+                            serde_json::json!({ "facts": [], "count": 0, "note": "unknown entity" }),
+                            start.elapsed(),
+                        ));
+                    }
+                }
+            }
+            None => None,
+        };
+
+        let facts = self
+            .inner
+            .store
+            .timeline(user_id, entity_id, limit)
+            .await
+            .map_err(kg_err)?;
+
+        let mut rendered = Vec::with_capacity(facts.len());
+        for fact in &facts {
+            rendered.push(self.inner.fact_json(fact).await);
+        }
+
+        Ok(ToolOutput::success(
+            serde_json::json!({ "facts": rendered, "count": facts.len() }),
+            start.elapsed(),
+        ))
+    }
+
+    fn requires_sanitization(&self) -> bool {
+        false // Output is our own DB content.
+    }
+
+    fn rate_limit_config(&self) -> Option<ToolRateLimitConfig> {
+        Some(ToolRateLimitConfig::new(20, 200))
+    }
+}
+
+pub struct KgStatsTool {
+    store: Arc<dyn KnowledgeGraphStore>,
+}
+
+impl KgStatsTool {
+    pub fn new(store: Arc<dyn KnowledgeGraphStore>) -> Self {
+        Self { store }
+    }
+}
+
+#[async_trait]
+impl Tool for KgStatsTool {
+    fn name(&self) -> &str {
+        "kg_stats"
+    }
+
+    fn description(&self) -> &str {
+        "Summarize the temporal knowledge graph: entity and fact counts, \
+         current vs expired facts, and the most-used predicates."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object", "properties": {}, "required": [] })
+    }
+
+    async fn execute(
+        &self,
+        _params: serde_json::Value,
+        ctx: &JobContext,
+    ) -> Result<ToolOutput, ToolError> {
+        let start = Instant::now();
+        let stats = self
+            .store
+            .stats(ctx.user_id.as_str())
+            .await
+            .map_err(kg_err)?;
+
+        Ok(ToolOutput::success(
+            serde_json::json!({
+                "entities": stats.entities,
+                "facts": stats.facts,
+                "current_facts": stats.current_facts,
+                "expired_facts": stats.expired_facts,
+                "top_predicates": stats
+                    .top_predicates
+                    .iter()
+                    .map(|(p, c)| serde_json::json!({ "predicate": p, "count": c }))
+                    .collect::<Vec<_>>(),
+            }),
+            start.elapsed(),
+        ))
+    }
+
+    fn requires_sanitization(&self) -> bool {
+        false // Output is our own DB content.
+    }
+
+    fn rate_limit_config(&self) -> Option<ToolRateLimitConfig> {
+        Some(ToolRateLimitConfig::new(20, 200))
+    }
+}
