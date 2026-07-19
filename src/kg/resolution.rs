@@ -59,6 +59,22 @@ impl EntityResolver {
         }
     }
 
+    /// Resolve WITHOUT creating: slug -> alias -> miss returns `None`.
+    ///
+    /// Read paths (queries, invalidation matching) use this so a lookup of an
+    /// unknown name never mints a phantom entity. No embedding step: SQL only.
+    pub async fn resolve_existing(
+        &self,
+        user_id: &str,
+        name: &str,
+    ) -> Result<Option<KgEntity>, KgError> {
+        let slug = slugify(name);
+        if let Some(entity) = self.store.find_entity_by_slug(user_id, &slug).await? {
+            return Ok(Some(entity));
+        }
+        self.store.find_entity_by_alias(user_id, &slug).await
+    }
+
     /// slug -> alias -> embedding >= threshold (records surface form as a new
     /// alias) -> create.
     pub async fn resolve_or_create(
@@ -389,6 +405,31 @@ mod tests {
         assert_eq!(r.entity.slug, "prime_box");
         // The surface form is now an alias for the canonical entity.
         assert!(store.aliases.lock().unwrap().contains_key("prime_desktop"));
+        assert_eq!(store.entities.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn resolve_existing_never_creates() {
+        let store = Arc::new(MockKgStore::default());
+        let canonical = store
+            .create_entity("u", "Prime Box", "prime_box", "host", None)
+            .await
+            .unwrap();
+        store
+            .add_alias(canonical.id, "u", "the prime machine", "the_prime_machine")
+            .await
+            .unwrap();
+        let resolver = EntityResolver::new(Arc::clone(&store) as _, None);
+
+        let by_slug = resolver.resolve_existing("u", "Prime Box").await.unwrap();
+        assert_eq!(by_slug.map(|e| e.id), Some(canonical.id));
+        let by_alias = resolver
+            .resolve_existing("u", "the prime machine")
+            .await
+            .unwrap();
+        assert_eq!(by_alias.map(|e| e.id), Some(canonical.id));
+        let miss = resolver.resolve_existing("u", "nonexistent").await.unwrap();
+        assert!(miss.is_none());
         assert_eq!(store.entities.lock().unwrap().len(), 1);
     }
 

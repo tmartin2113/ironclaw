@@ -11,6 +11,7 @@ mod grep_tool;
 mod http;
 mod job;
 mod json;
+pub mod kg;
 pub mod memory;
 mod message;
 pub mod path_utils;
@@ -42,6 +43,7 @@ pub use job::{
     PromptQueue, SchedulerSlot,
 };
 pub use json::JsonTool;
+pub use kg::{KgAssertTool, KgInvalidateTool};
 pub use memory::{MemoryReadTool, MemorySearchTool, MemoryTreeTool, MemoryWriteTool};
 pub use message::MessageTool;
 pub use plan::PlanUpdateTool;

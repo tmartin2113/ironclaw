@@ -634,6 +634,16 @@ impl AppBuilder {
                 "Memory tools configured with per-user workspace resolver"
             );
 
+            // Knowledge-graph tools share the same database (the
+            // KnowledgeGraphStore supertrait bound) and embeddings handle.
+            let db_for_kg = Arc::clone(db);
+            let kg_store: Arc<dyn crate::db::KnowledgeGraphStore> = db_for_kg;
+            let kg_resolver = Arc::new(crate::kg::resolution::EntityResolver::new(
+                Arc::clone(&kg_store),
+                embeddings.clone(),
+            ));
+            tools.register_kg_tools(kg_store, kg_resolver);
+
             (Some(ws), Some(pool_for_hooks))
         } else {
             (None, None)

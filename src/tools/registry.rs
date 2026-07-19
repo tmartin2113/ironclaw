@@ -645,6 +645,26 @@ impl ToolRegistry {
         tracing::debug!("Registered 4 memory tools");
     }
 
+    /// Register knowledge-graph tools (temporal facts about entities).
+    ///
+    /// Registered beside the memory tools wherever a database with
+    /// `KnowledgeGraphStore` support is available.
+    pub fn register_kg_tools(
+        &self,
+        store: Arc<dyn crate::db::KnowledgeGraphStore>,
+        resolver: Arc<crate::kg::resolution::EntityResolver>,
+    ) {
+        self.register_sync(Arc::new(crate::tools::builtin::KgAssertTool::new(
+            Arc::clone(&store),
+            Arc::clone(&resolver),
+        )));
+        self.register_sync(Arc::new(crate::tools::builtin::KgInvalidateTool::new(
+            store, resolver,
+        )));
+
+        tracing::debug!("Registered 2 knowledge-graph tools");
+    }
+
     /// Register memory tools with a fixed workspace (backward compatibility).
     ///
     /// Memory tools require a workspace for persistence. Call this after
