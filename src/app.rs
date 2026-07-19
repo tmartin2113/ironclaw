@@ -578,8 +578,10 @@ impl AppBuilder {
             let emb_cache_config = EmbeddingCacheConfig {
                 max_entries: self.config.embeddings.cache_size,
             };
+            let owner_kg: Arc<dyn crate::db::KnowledgeGraphStore> = db.clone();
             let mut ws = Workspace::new_with_db(workspace_user_id, db.clone())
-                .with_search_config(&self.config.search);
+                .with_search_config(&self.config.search)
+                .with_kg(owner_kg);
 
             if let Some(ref emb) = embeddings {
                 ws = ws.with_embeddings_cached(emb.clone(), emb_cache_config.clone());

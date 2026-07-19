@@ -237,8 +237,10 @@ impl WorkspacePool {
     /// Build a workspace for a user, applying search config, embeddings,
     /// global read scopes, memory layers, and admin prompt.
     fn build_workspace(&self, user_id: &str) -> Workspace {
+        let db_for_kg = Arc::clone(&self.db);
         let mut ws = Workspace::new_with_db(user_id, Arc::clone(&self.db))
             .with_search_config(&self.search_config)
+            .with_kg(db_for_kg)
             .with_admin_prompt()
             .with_admin_prompt_cache(Arc::clone(&self.admin_prompt_cache));
 

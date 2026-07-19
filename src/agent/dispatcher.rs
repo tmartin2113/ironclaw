@@ -175,7 +175,11 @@ impl Agent {
         let system_prompt =
             if let Some(scoped_workspace) = self.workspace_for_user(&message.user_id) {
                 match scoped_workspace
-                    .system_prompt_for_context_tz(is_group_chat, user_tz)
+                    .system_prompt_for_context_tz_with_message(
+                        is_group_chat,
+                        user_tz,
+                        Some(&message.content),
+                    )
                     .await
                 {
                     Ok(prompt) if !prompt.is_empty() => Some(prompt),

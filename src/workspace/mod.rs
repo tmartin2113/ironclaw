@@ -559,6 +559,10 @@ pub struct Workspace {
     /// reads from this cache instead of hitting the database on every turn.
     /// Populated by `WorkspacePool` in multi-tenant mode.
     admin_prompt_cache: Option<Arc<tokio::sync::RwLock<Option<String>>>>,
+    /// Knowledge-graph store for fact injection into the system prompt.
+    // arch-exempt: optional_arc, workspace is constructed without a database in
+    // seeds/tests and libSQL-less paths; plan docs/plans/2026-07-16-temporal-kg-plan.md
+    kg: Option<Arc<dyn crate::db::KnowledgeGraphStore>>,
 }
 
 impl Workspace {
@@ -574,6 +578,7 @@ impl Workspace {
             storage: WorkspaceStorage::Repo(Repository::new(pool)),
             embeddings: None,
             bootstrap_pending: std::sync::atomic::AtomicBool::new(false),
+            kg: None,
             bootstrap_completed: std::sync::atomic::AtomicBool::new(false),
             search_defaults: SearchConfig::default(),
             memory_layers,
@@ -596,6 +601,7 @@ impl Workspace {
             storage: WorkspaceStorage::Db(db),
             embeddings: None,
             bootstrap_pending: std::sync::atomic::AtomicBool::new(false),
+            kg: None,
             bootstrap_completed: std::sync::atomic::AtomicBool::new(false),
             search_defaults: SearchConfig::default(),
             memory_layers,
@@ -705,6 +711,11 @@ impl Workspace {
     /// When enabled, `system_prompt_for_context_inner()` reads `SYSTEM.md`
     /// from the `__admin__` scope and injects it before identity files.
     /// Only set in multi-tenant mode (via `WorkspacePool`).
+    pub fn with_kg(mut self, kg: Arc<dyn crate::db::KnowledgeGraphStore>) -> Self {
+        self.kg = Some(kg);
+        self
+    }
+
     pub fn with_admin_prompt(mut self) -> Self {
         self.admin_prompt_enabled = true;
         self
@@ -814,6 +825,7 @@ impl Workspace {
             privacy_classifier: self.privacy_classifier.clone(),
             admin_prompt_enabled: self.admin_prompt_enabled,
             admin_prompt_cache: self.admin_prompt_cache.clone(),
+            kg: self.kg.clone(),
         }
     }
 
@@ -1659,7 +1671,20 @@ impl Workspace {
         is_group_chat: bool,
         tz: chrono_tz::Tz,
     ) -> Result<String, WorkspaceError> {
-        self.system_prompt_for_context_inner(is_group_chat, Some(tz))
+        self.system_prompt_for_context_inner(is_group_chat, Some(tz), None)
+            .await
+    }
+
+    /// Build the system prompt with the inbound message available for
+    /// knowledge-graph fact injection (entity mentions in the message pull
+    /// their current facts into a "Known facts" block).
+    pub async fn system_prompt_for_context_tz_with_message(
+        &self,
+        is_group_chat: bool,
+        tz: chrono_tz::Tz,
+        latest_user_message: Option<&str>,
+    ) -> Result<String, WorkspaceError> {
+        self.system_prompt_for_context_inner(is_group_chat, Some(tz), latest_user_message)
             .await
     }
 
@@ -1671,7 +1696,7 @@ impl Workspace {
         &self,
         is_group_chat: bool,
     ) -> Result<String, WorkspaceError> {
-        self.system_prompt_for_context_inner(is_group_chat, None)
+        self.system_prompt_for_context_inner(is_group_chat, None, None)
             .await
     }
 
@@ -1722,6 +1747,7 @@ impl Workspace {
         &self,
         is_group_chat: bool,
         tz: Option<chrono_tz::Tz>,
+        latest_user_message: Option<&str>,
     ) -> Result<String, WorkspaceError> {
         let mut parts = Vec::new();
 
@@ -1815,6 +1841,18 @@ impl Workspace {
             if !recent.is_empty() {
                 parts.push(recent.to_string());
             }
+        }
+
+        // Knowledge-graph fact injection: entities mentioned in the inbound
+        // message pull their current facts into the prompt. Slug/alias SQL
+        // lookups only — no embedding calls on this hot path. Personal
+        // context, so excluded from group chats like MEMORY.md.
+        if !is_group_chat
+            && let (Some(kg), Some(message)) = (&self.kg, latest_user_message)
+            && let Some(block) =
+                crate::kg::inject::build_fact_block(kg.as_ref(), &self.user_id, message, 1200).await
+        {
+            parts.push(block);
         }
 
         // Add today's memory context (last 2 days of daily logs)
