@@ -1197,6 +1197,25 @@ impl AppBuilder {
                 .await;
         }
 
+        // Register KG extraction hook (mines durable facts on session end).
+        // ONLY on the cheap provider — extraction never runs on the primary.
+        if let (Some(db), Some(cheap)) = (&self.db, &cheap_llm) {
+            let db_for_hook = Arc::clone(db);
+            let kg: Arc<dyn crate::db::KnowledgeGraphStore> = db_for_hook;
+            let resolver = Arc::new(crate::kg::resolution::EntityResolver::new(
+                Arc::clone(&kg),
+                embeddings.clone(),
+            ));
+            hooks
+                .register(Arc::new(crate::hooks::KgExtractionHook::new(
+                    Arc::clone(db) as Arc<dyn crate::db::ConversationStore>,
+                    kg,
+                    resolver,
+                    Arc::clone(cheap),
+                )))
+                .await;
+        }
+
         let agent_session_manager =
             Arc::new(AgentSessionManager::new().with_hooks(Arc::clone(&hooks)));
 
