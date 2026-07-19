@@ -16,6 +16,9 @@ pub mod migration_fixup;
 pub mod postgres;
 
 #[cfg(feature = "postgres")]
+pub mod postgres_kg;
+
+#[cfg(feature = "postgres")]
 pub mod tls;
 
 #[cfg(feature = "libsql")]
@@ -43,6 +46,9 @@ use crate::history::{
     AgentJobRecord, AgentJobSummary, ConversationMessage, ConversationSummary, JobEventRecord,
     LlmCallRecord, SandboxJobRecord, SandboxJobSummary, SettingRow,
 };
+/// Re-exported for downstream consumers (tools, hooks) that depend on the
+/// narrow `KnowledgeGraphStore` sub-trait rather than the full `Database`.
+pub use crate::kg::store::KnowledgeGraphStore;
 use crate::workspace::{ChunkWrite, MemoryChunk, MemoryDocument, WorkspaceEntry};
 use crate::workspace::{SearchConfig, SearchResult};
 
@@ -1300,6 +1306,7 @@ pub trait Database:
     + UserStore
     + ChannelPairingStore
     + IdentityStore
+    + KnowledgeGraphStore
     + Send
     + Sync
 {
