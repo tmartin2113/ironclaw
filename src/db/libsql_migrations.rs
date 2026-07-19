@@ -1007,6 +1007,58 @@ WHERE key = 'wasm.default_fuel_limit'
   AND CAST(json_extract(value, '$') AS INTEGER) = 10000000;
 "#,
     ),
+    (
+        26,
+        "knowledge_graph",
+        // SQLite dialect of migrations/V31__knowledge_graph.sql:
+        // UUID -> TEXT (ids generated in Rust), TIMESTAMPTZ -> TEXT RFC3339,
+        // JSONB -> TEXT, VECTOR -> BLOB (LE f32s, cosine computed in Rust),
+        // partial indexes -> plain indexes.
+        r#"
+CREATE TABLE IF NOT EXISTS kg_entities (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    entity_type TEXT NOT NULL DEFAULT 'unknown',
+    properties TEXT NOT NULL DEFAULT '{}',
+    embedding BLOB,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    UNIQUE (user_id, slug)
+);
+CREATE TABLE IF NOT EXISTS kg_entity_aliases (
+    id TEXT PRIMARY KEY,
+    entity_id TEXT NOT NULL REFERENCES kg_entities(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL,
+    alias TEXT NOT NULL,
+    alias_slug TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    UNIQUE (user_id, alias_slug)
+);
+CREATE TABLE IF NOT EXISTS kg_facts (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    subject_id TEXT NOT NULL REFERENCES kg_entities(id),
+    predicate TEXT NOT NULL,
+    object_id TEXT REFERENCES kg_entities(id),
+    object_value TEXT,
+    valid_from TEXT,
+    valid_to TEXT,
+    recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    superseded_by TEXT REFERENCES kg_facts(id),
+    confidence REAL NOT NULL DEFAULT 1.0,
+    source TEXT NOT NULL,
+    provenance TEXT NOT NULL DEFAULT '{}',
+    CHECK ((object_id IS NULL) <> (object_value IS NULL))
+);
+CREATE INDEX IF NOT EXISTS idx_kg_facts_subject ON kg_facts(user_id, subject_id);
+CREATE INDEX IF NOT EXISTS idx_kg_facts_object ON kg_facts(user_id, object_id);
+CREATE INDEX IF NOT EXISTS idx_kg_facts_pred ON kg_facts(user_id, predicate);
+CREATE INDEX IF NOT EXISTS idx_kg_facts_open ON kg_facts(user_id, subject_id, predicate);
+CREATE INDEX IF NOT EXISTS idx_kg_aliases_lookup ON kg_entity_aliases(user_id, alias_slug);
+"#,
+    ),
 ];
 
 /// Migrations whose ADD COLUMN should be skipped when the column already
