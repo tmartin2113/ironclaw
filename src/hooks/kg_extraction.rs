@@ -139,7 +139,7 @@ impl Hook for KgExtractionHook {
             .collect::<Vec<_>>()
             .join("\n");
         let truncated = if transcript.len() > MAX_TRANSCRIPT_CHARS {
-            &transcript[..transcript.floor_char_boundary(MAX_TRANSCRIPT_CHARS)]
+            &transcript[..transcript.floor_char_boundary(MAX_TRANSCRIPT_CHARS)] // safety: floor_char_boundary clamps to a char boundary
         } else {
             &transcript
         };
@@ -256,7 +256,8 @@ impl Hook for KgExtractionHook {
     }
 }
 
-#[cfg(all(test, feature = "libsql"))]
+#[cfg(feature = "libsql")]
+#[cfg(test)]
 mod tests {
     use chrono::Utc;
     use rust_decimal::Decimal;

@@ -42,7 +42,7 @@ fn default_confidence() -> f32 {
 /// pathological inputs while still skipping prose brackets ("[my] facts").
 const MAX_ARRAY_CANDIDATES: usize = 16;
 
-/// Extract a balanced `[...]` fragment starting at byte offset `start`.
+/// Extract a bracket-balanced array fragment starting at byte offset `start`.
 fn balanced_array_at(reply: &str, start: usize) -> Option<&str> {
     let bytes = reply.as_bytes();
     let mut depth = 0usize;
