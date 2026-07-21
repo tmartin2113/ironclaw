@@ -280,6 +280,13 @@ impl HeartbeatRunner {
                 iv.tick().await;
             }
 
+            // Persist liveness FIRST, before the quiet-hours check. The
+            // agent is alive whether or not it's a quiet window — if we
+            // only persisted inside `tick()` (skipped during quiet hours),
+            // `last_run` would age out during any quiet window longer than
+            // 2x the interval, and the watchdog would false-page.
+            self.persist_liveness(failures).await;
+
             // Skip during quiet hours
             if self.config.is_quiet_hours() {
                 tracing::trace!("Heartbeat skipped: quiet hours");
@@ -287,6 +294,12 @@ impl HeartbeatRunner {
             }
 
             failures = self.tick(failures).await;
+            // Persist the OUTCOME failure count (after the tick ran), so a
+            // tick that pushes failures to max_failures is observable in
+            // heartbeat_state before the loop breaks below. `enabled`
+            // always reflects the CONFIG value, not this loop's self-disable
+            // — the watchdog must keep evaluating a failing heartbeat.
+            self.persist_liveness(failures).await;
             if failures >= i64::from(self.config.max_failures) {
                 tracing::error!("Heartbeat disabled after {} consecutive failures", failures);
                 break;
@@ -294,13 +307,61 @@ impl HeartbeatRunner {
         }
     }
 
-    /// Run one heartbeat tick: persist liveness, kick off the background
-    /// hygiene/episodic-memory sweeps, then run the checklist check and
-    /// notify on findings.
+    /// Upsert the `heartbeat_state` row: last_run=now, next_run=now+interval,
+    /// enabled=config.enabled (NOT the loop's self-disable — a failing
+    /// heartbeat must stay `enabled=true` in the row so the watchdog, which
+    /// skips disabled heartbeats, still evaluates it), and
+    /// consecutive_failures=`failures` as given (never capped by the
+    /// caller's max_failures break).
     ///
-    /// Liveness is persisted FIRST (fail-open — a write error is logged at
-    /// `debug!` and never breaks the tick) so a stalled or erroring checklist
-    /// body is still observable via `heartbeat_state`.
+    /// `interval_seconds` is 86400 (daily) when `fire_at` is configured,
+    /// since the real cadence is ~once/day, not `config.interval` (which
+    /// defaults to 1800s and would otherwise make the watchdog's
+    /// 2x-interval staleness threshold trip on a normal daily gap).
+    ///
+    /// Fail-open: a write error is logged at `debug!` and never propagates —
+    /// liveness persistence must never break the heartbeat loop.
+    pub async fn persist_liveness(&self, failures: i64) {
+        let Some(store) = &self.session_store else {
+            return;
+        };
+        let now = chrono::Utc::now();
+        let interval_secs = if self.config.fire_at.is_some() {
+            86_400
+        } else {
+            self.interval_secs()
+        };
+        let state = crate::db::HeartbeatLiveness {
+            user_id: self.workspace.user_id().to_string(),
+            // `heartbeat_state.agent_id` is UUID-typed on the PostgreSQL
+            // side; there is no per-agent heartbeat concept today, so
+            // this is always `None` (stored as NULL / one row per
+            // user_id). See Task 1 review note — do NOT change this to
+            // `Some(some_string)` without a real UUID, or the PG upsert
+            // fails.
+            agent_id: None,
+            last_run: now,
+            next_run: now
+                + chrono::Duration::try_seconds(interval_secs)
+                    // silent-ok: interval_secs is always a small positive
+                    // number of seconds (config interval or the 86400
+                    // fire_at constant); this only guards a pathological value.
+                    .unwrap_or_else(|| chrono::Duration::seconds(interval_secs)),
+            interval_seconds: interval_secs,
+            enabled: self.config.enabled,
+            consecutive_failures: failures,
+        };
+        if let Err(e) = store.upsert_heartbeat_state(&state).await {
+            tracing::debug!("heartbeat: liveness upsert failed: {e}");
+        }
+    }
+
+    /// Run one heartbeat tick: kick off the background hygiene/episodic-memory
+    /// sweeps, then run the checklist check and notify on findings.
+    ///
+    /// Liveness persistence is owned by `persist_liveness()`, called by
+    /// `run()` around this method — `tick()` itself no longer upserts
+    /// `heartbeat_state`.
     ///
     /// `prior_failures` is the consecutive-failure count going into this
     /// tick; the returned value is the count after this tick (0 on success,
@@ -308,32 +369,6 @@ impl HeartbeatRunner {
     /// tests) thread this value across ticks.
     pub async fn tick(&mut self, prior_failures: i64) -> i64 {
         let now = chrono::Utc::now();
-
-        if let Some(store) = &self.session_store {
-            let state = crate::db::HeartbeatLiveness {
-                user_id: self.workspace.user_id().to_string(),
-                // `heartbeat_state.agent_id` is UUID-typed on the PostgreSQL
-                // side; there is no per-agent heartbeat concept today, so
-                // this is always `None` (stored as NULL / one row per
-                // user_id). See Task 1 review note — do NOT change this to
-                // `Some(some_string)` without a real UUID, or the PG upsert
-                // fails.
-                agent_id: None,
-                last_run: now,
-                next_run: now
-                    + chrono::Duration::from_std(self.config.interval)
-                        // silent-ok: heartbeat interval is always a small
-                        // number of seconds/minutes and fits chrono::Duration;
-                        // this only guards against a pathological config.
-                        .unwrap_or_else(|_| chrono::Duration::seconds(self.interval_secs())),
-                interval_seconds: self.interval_secs(),
-                enabled: self.config.enabled,
-                consecutive_failures: prior_failures,
-            };
-            if let Err(e) = store.upsert_heartbeat_state(&state).await {
-                tracing::debug!("heartbeat: liveness upsert failed: {e}");
-            }
-        }
         tracing::debug!("heartbeat: tick at {now}");
 
         // Run memory hygiene in the background so it never delays the
