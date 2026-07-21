@@ -321,9 +321,8 @@ impl ConversationStore for PgBackend {
             })?;
         let interval_seconds = i32::try_from(s.interval_seconds)
             .map_err(|e| DatabaseError::Query(format!("interval_seconds out of range: {e}")))?;
-        let consecutive_failures = i32::try_from(s.consecutive_failures).map_err(|e| {
-            DatabaseError::Query(format!("consecutive_failures out of range: {e}"))
-        })?;
+        let consecutive_failures = i32::try_from(s.consecutive_failures)
+            .map_err(|e| DatabaseError::Query(format!("consecutive_failures out of range: {e}")))?;
         let mut conn = self
             .pool()
             .get()

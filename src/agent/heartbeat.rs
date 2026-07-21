@@ -188,7 +188,6 @@ pub struct HeartbeatRunner {
     /// raw database handle used to enumerate conversations + load their turns.
     session_memory: Option<Arc<crate::agent::session_memory::SessionMemory>>,
     session_store: Option<Arc<dyn crate::db::Database>>,
-    consecutive_failures: u32,
 }
 
 impl HeartbeatRunner {
@@ -208,7 +207,6 @@ impl HeartbeatRunner {
             store: None,
             session_memory: None,
             session_store: None,
-            consecutive_failures: 0,
         }
     }
 
@@ -272,6 +270,7 @@ impl HeartbeatRunner {
             );
         }
 
+        let mut failures: i64 = 0;
         loop {
             if let Some(fire_at) = self.config.fire_at {
                 let sleep_dur = duration_until_next_fire(fire_at, self.config.resolved_tz());
@@ -287,65 +286,110 @@ impl HeartbeatRunner {
                 continue;
             }
 
-            // Run memory hygiene in the background so it never delays the
-            // heartbeat checklist. Failures are logged inside run_if_due.
-            let hygiene_workspace = Arc::clone(&self.workspace);
-            let hygiene_config = self.hygiene_config.clone();
-            tokio::spawn(async move {
-                let report =
-                    crate::workspace::hygiene::run_if_due(&hygiene_workspace, &hygiene_config)
-                        .await;
-                if report.had_work() {
-                    tracing::info!(
-                        directories_cleaned = ?report.directories_cleaned,
-                        versions_pruned = report.versions_pruned,
-                        "heartbeat: memory hygiene deleted stale documents"
-                    );
-                }
-            });
-
-            // Episodic-memory backstop: summarize any recently-ended
-            // conversation that has no per-session file yet. Fire-and-forget so
-            // it never delays the heartbeat checklist; idempotent + fail-soft.
-            if let (Some(mem), Some(store)) =
-                (self.session_memory.clone(), self.session_store.clone())
-            {
-                tokio::spawn(async move {
-                    let since = chrono::Utc::now() - chrono::Duration::hours(24);
-                    let n = mem.sweep(&store, since).await;
-                    if n > 0 {
-                        tracing::debug!("heartbeat: episodic sweep summarized {n} conversation(s)");
-                    }
-                });
-            }
-
-            match self.check_heartbeat().await {
-                HeartbeatResult::Ok => {
-                    tracing::trace!("Heartbeat OK");
-                    self.consecutive_failures = 0;
-                }
-                HeartbeatResult::NeedsAttention(message) => {
-                    tracing::info!("Heartbeat needs attention: {}", message);
-                    self.consecutive_failures = 0;
-                    self.send_notification(&message).await;
-                }
-                HeartbeatResult::Skipped => {
-                    tracing::trace!("Heartbeat skipped");
-                }
-                HeartbeatResult::Failed(error) => {
-                    tracing::error!("Heartbeat failed: {}", error);
-                    self.consecutive_failures += 1;
-
-                    if self.consecutive_failures >= self.config.max_failures {
-                        tracing::error!(
-                            "Heartbeat disabled after {} consecutive failures",
-                            self.consecutive_failures
-                        );
-                        break;
-                    }
-                }
+            failures = self.tick(failures).await;
+            if failures >= i64::from(self.config.max_failures) {
+                tracing::error!("Heartbeat disabled after {} consecutive failures", failures);
+                break;
             }
         }
+    }
+
+    /// Run one heartbeat tick: persist liveness, kick off the background
+    /// hygiene/episodic-memory sweeps, then run the checklist check and
+    /// notify on findings.
+    ///
+    /// Liveness is persisted FIRST (fail-open — a write error is logged at
+    /// `debug!` and never breaks the tick) so a stalled or erroring checklist
+    /// body is still observable via `heartbeat_state`.
+    ///
+    /// `prior_failures` is the consecutive-failure count going into this
+    /// tick; the returned value is the count after this tick (0 on success,
+    /// unchanged on skip, incremented on failure). Callers (`run()`, and
+    /// tests) thread this value across ticks.
+    pub async fn tick(&mut self, prior_failures: i64) -> i64 {
+        let now = chrono::Utc::now();
+
+        if let Some(store) = &self.session_store {
+            let state = crate::db::HeartbeatLiveness {
+                user_id: self.workspace.user_id().to_string(),
+                // `heartbeat_state.agent_id` is UUID-typed on the PostgreSQL
+                // side; there is no per-agent heartbeat concept today, so
+                // this is always `None` (stored as NULL / one row per
+                // user_id). See Task 1 review note — do NOT change this to
+                // `Some(some_string)` without a real UUID, or the PG upsert
+                // fails.
+                agent_id: None,
+                last_run: now,
+                next_run: now
+                    + chrono::Duration::from_std(self.config.interval)
+                        // silent-ok: heartbeat interval is always a small
+                        // number of seconds/minutes and fits chrono::Duration;
+                        // this only guards against a pathological config.
+                        .unwrap_or_else(|_| chrono::Duration::seconds(self.interval_secs())),
+                interval_seconds: self.interval_secs(),
+                enabled: self.config.enabled,
+                consecutive_failures: prior_failures,
+            };
+            if let Err(e) = store.upsert_heartbeat_state(&state).await {
+                tracing::debug!("heartbeat: liveness upsert failed: {e}");
+            }
+        }
+        tracing::debug!("heartbeat: tick at {now}");
+
+        // Run memory hygiene in the background so it never delays the
+        // heartbeat checklist. Failures are logged inside run_if_due.
+        let hygiene_workspace = Arc::clone(&self.workspace);
+        let hygiene_config = self.hygiene_config.clone();
+        tokio::spawn(async move {
+            let report =
+                crate::workspace::hygiene::run_if_due(&hygiene_workspace, &hygiene_config).await;
+            if report.had_work() {
+                tracing::info!(
+                    directories_cleaned = ?report.directories_cleaned,
+                    versions_pruned = report.versions_pruned,
+                    "heartbeat: memory hygiene deleted stale documents"
+                );
+            }
+        });
+
+        // Episodic-memory backstop: summarize any recently-ended
+        // conversation that has no per-session file yet. Fire-and-forget so
+        // it never delays the heartbeat checklist; idempotent + fail-soft.
+        if let (Some(mem), Some(store)) = (self.session_memory.clone(), self.session_store.clone())
+        {
+            tokio::spawn(async move {
+                let since = chrono::Utc::now() - chrono::Duration::hours(24);
+                let n = mem.sweep(&store, since).await;
+                if n > 0 {
+                    tracing::debug!("heartbeat: episodic sweep summarized {n} conversation(s)");
+                }
+            });
+        }
+
+        match self.check_heartbeat().await {
+            HeartbeatResult::Ok => {
+                tracing::trace!("Heartbeat OK");
+                0
+            }
+            HeartbeatResult::NeedsAttention(message) => {
+                tracing::info!("Heartbeat needs attention: {}", message);
+                self.send_notification(&message).await;
+                0
+            }
+            HeartbeatResult::Skipped => {
+                tracing::trace!("Heartbeat skipped");
+                prior_failures
+            }
+            HeartbeatResult::Failed(error) => {
+                tracing::error!("Heartbeat failed: {}", error);
+                prior_failures + 1
+            }
+        }
+    }
+
+    /// The configured heartbeat interval, in whole seconds.
+    pub fn interval_secs(&self) -> i64 {
+        self.config.interval.as_secs() as i64
     }
 
     /// Run a single heartbeat check.
