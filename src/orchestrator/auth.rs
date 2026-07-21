@@ -121,7 +121,10 @@ pub async fn worker_auth_middleware(
     next: Next,
 ) -> Result<Response, StatusCode> {
     let path = request.uri().path().to_string();
-    let job_id = extract_job_id_from_path(&path).ok_or(StatusCode::BAD_REQUEST)?;
+    // A malformed job_id yields the same 401 as a missing/invalid token so
+    // unauthenticated peers can't distinguish path-shape errors from auth
+    // failures (pre-auth response oracle).
+    let job_id = extract_job_id_from_path(&path).ok_or(StatusCode::UNAUTHORIZED)?;
 
     let token = request
         .headers()

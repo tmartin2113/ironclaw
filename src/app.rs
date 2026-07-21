@@ -694,10 +694,18 @@ impl AppBuilder {
             }
         }
 
+        // Fires exactly once on the startup path (build_all -> init_tools);
+        // init_extensions reuses the same predicate without re-warning.
+        // warn! deliberately surfaces in the REPL/TUI here — the user must
+        // see why shell/file/builder tools are absent on a default install.
+        if !local_host_tools_allowed(&self.config) {
+            tracing::warn!(
+                "Local host tools (shell/file/builder) are disabled because the sandbox is enabled (SANDBOX_ENABLED defaults to true) and ALLOW_LOCAL_TOOLS=false; set ALLOW_LOCAL_TOOLS=true to keep host tools alongside the sandbox, or set SANDBOX_ENABLED=false"
+            );
+        }
+
         // Register builder tool if enabled
-        let builder = if self.config.builder.enabled
-            && (self.config.agent.allow_local_tools || !self.config.sandbox.enabled)
-        {
+        let builder = if self.config.builder.enabled && local_host_tools_allowed(&self.config) {
             let b = tools
                 .register_builder_tool(llm.clone(), Some(self.config.builder.to_builder_config()))
                 .await;
@@ -1125,8 +1133,8 @@ impl AppBuilder {
 
         // register_builder_tool() already calls register_dev_tools() internally,
         // so only register them here when the builder didn't already do it.
-        let builder_registered_dev_tools = self.config.builder.enabled
-            && (self.config.agent.allow_local_tools || !self.config.sandbox.enabled);
+        let builder_registered_dev_tools =
+            self.config.builder.enabled && local_host_tools_allowed(&self.config);
         if self.config.agent.allow_local_tools && !builder_registered_dev_tools {
             tools.register_dev_tools();
         }
@@ -1678,6 +1686,14 @@ async fn cleanup_ghost_seeded_tool_permissions(db: Option<&Arc<dyn Database>>, o
     }
 }
 
+/// Local host tools (shell/file/builder) register only when the user
+/// explicitly allows them alongside the sandbox, or the sandbox is off.
+/// With env-only defaults (SANDBOX_ENABLED=true, ALLOW_LOCAL_TOOLS unset)
+/// this is false — `init_tools` warns once so the absence isn't silent.
+fn local_host_tools_allowed(config: &Config) -> bool {
+    config.agent.allow_local_tools || !config.sandbox.enabled
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1717,6 +1733,32 @@ mod tests {
             .await
             .expect("reading the credential back from the ephemeral store must succeed");
         assert_eq!(decrypted.expose(), "tok-abc");
+    }
+
+    /// The gate for local host tools (shell/file/builder) and the startup
+    /// warning both key off `local_host_tools_allowed`. Env-only fresh-install
+    /// defaults (SANDBOX_ENABLED=true, ALLOW_LOCAL_TOOLS unset=false) must
+    /// evaluate false so the warning fires; either opt-in flips it.
+    #[cfg(feature = "libsql")]
+    #[test]
+    fn local_host_tools_gate_matches_fresh_install_defaults() {
+        let dir = tempfile::tempdir().expect("tempdir should be creatable");
+        let mut config = crate::config::Config::for_testing(
+            dir.path().join("db.sqlite"),
+            dir.path().join("skills"),
+            dir.path().join("installed-skills"),
+        );
+
+        config.sandbox.enabled = true;
+        config.agent.allow_local_tools = false;
+        assert!(!super::local_host_tools_allowed(&config));
+
+        config.agent.allow_local_tools = true;
+        assert!(super::local_host_tools_allowed(&config));
+
+        config.agent.allow_local_tools = false;
+        config.sandbox.enabled = false;
+        assert!(super::local_host_tools_allowed(&config));
     }
 
     struct SessionStartHook {

@@ -556,7 +556,7 @@ pub fn validate_telegram_v1_v2_exclusivity(
 /// gateway on every interface (`0.0.0.0`, `::`, `[::]`, `*`).
 ///
 /// A specific address — loopback (`127.0.0.1`, `::1`), a private/LAN IP, or
-/// the tailnet IP the live deploy binds (`100.72.16.52`) — is NOT a wildcard
+/// a specific tailnet/CGNAT address (e.g. `100.64.0.7`) — is NOT a wildcard
 /// and returns `false`. Surrounding brackets and whitespace are trimmed so
 /// `[::]` and ` :: ` are recognized.
 pub(crate) fn is_wildcard_bind(host: &str) -> bool {
@@ -907,8 +907,8 @@ mod tests {
         assert!(!is_wildcard_bind("127.0.0.1"));
         assert!(!is_wildcard_bind("::1"));
         assert!(!is_wildcard_bind("[::1]"));
-        // Tailnet IP the live deploy binds — must NOT be treated as wildcard.
-        assert!(!is_wildcard_bind("100.72.16.52"));
+        // A specific tailnet/CGNAT address must NOT be treated as wildcard.
+        assert!(!is_wildcard_bind("100.64.0.7"));
         assert!(!is_wildcard_bind("192.168.1.10"));
         assert!(!is_wildcard_bind(""));
     }
@@ -939,11 +939,11 @@ mod tests {
         // A specific (non-loopback) IP is always allowed, no opt-in needed.
         unsafe {
             std::env::remove_var("GATEWAY_ALLOW_WILDCARD_BIND");
-            std::env::set_var("GATEWAY_HOST", "100.72.16.52");
+            std::env::set_var("GATEWAY_HOST", "100.64.0.7");
         }
         let cfg = ChannelsConfig::resolve(&settings, "owner").expect("resolve specific IP");
         let gw = cfg.gateway.expect("gateway");
-        assert_eq!(gw.host, "100.72.16.52");
+        assert_eq!(gw.host, "100.64.0.7");
 
         // SAFETY: under ENV_MUTEX
         unsafe {

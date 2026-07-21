@@ -7,19 +7,19 @@ IronClaw is built from the ground up with security as a core principle. We use a
 
 <CardGroup cols={2}>
   <Card title="Encrypted at rest" icon="lock">
-    Secrets rest encrypted, and are injected at the host boundary only for approved endpoints.
+    Secrets rest encrypted. For WASM tools they are injected at the host boundary only for approved endpoints; worker-mode job containers get no stored secrets — they proxy LLM calls through the orchestrator.
   </Card>
 
   <Card title="Sandboxed execution" icon="cubes">
-    Tool run in containers, are resource limited and can only contact allowlisted endpoints.
+    WASM tools run in-process with fuel and memory limits. Background jobs run in resource-limited Docker containers with dropped capabilities.
   </Card>
 
   <Card title="Leak Detection" icon="shield">
-    Outbound traffic is scanned in real time. Secret-like data is blocked before exfiltration.
+    Data flowing to and from the LLM — tool output and model responses — is scanned; secret-like data is blocked before it leaves.
   </Card>
 
   <Card title="Network Allowlisting" icon="server">
-    Tools can reach only pre-approved endpoints. No silent phone-home to unknown hosts.
+    WASM tools can reach only pre-approved endpoints. No silent phone-home to unknown hosts.
   </Card>
 </CardGroup>
 
@@ -32,7 +32,7 @@ The security architecture illustrates IronClaw's **defense in depth** approach w
 
 ![Data Flow Diagram](/images/security/data-flow.png)
 
-At all point, secrets are separated from regular data and handled with extra care. They are encrypted at rest, never enter the container, and are injected into outgoing requests at the network proxy layer.
+At all points, secrets are separated from regular data and handled with extra care. They are encrypted at rest and never enter job containers — workers proxy their LLM calls back to the orchestrator, which holds the real credentials. For WASM tools, credentials are injected into outgoing requests at the host boundary.
 
 ---
 
@@ -84,7 +84,9 @@ cat ../../../etc/passwd
 
 ## Credential Management
 
-Tools cannot access secrets directly, instead, they define what keys, oauth tokens, or API credential they need. Then they proceed to create the necessary requests, and the network proxy injects these credentials into outgoing requests without exposing them to the container.
+WASM tools cannot access secrets directly, instead, they define what keys, oauth tokens, or API credential they need. Then they proceed to create the necessary requests, and the host injects these credentials into outgoing requests without exposing them to the WASM module.
+
+Sandboxed job containers work differently depending on the job mode. Worker-mode jobs receive no stored secrets: the worker inside the container proxies its LLM calls through the orchestrator's HTTP API, which holds the real API keys and handles authentication on the host side. Claude Code-mode jobs are the exception — the container receives an Anthropic credential (`ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`) in its environment because the Claude CLI calls Anthropic directly, and when per-job MCP is enabled the mounted MCP server config may carry credentials for those servers.
 
 ```json
   "credentials": {
@@ -100,7 +102,7 @@ Tools cannot access secrets directly, instead, they define what keys, oauth toke
 
 ### Limited Network Access
 
-Tools must be explicit about which external services they can contact. This is configured in the `capabilities` section of your agent config:
+WASM tools must be explicit about which external services they can contact. This is configured in the `capabilities` section of your agent config:
 
 ```json
 {
@@ -112,4 +114,6 @@ Tools must be explicit about which external services they can contact. This is c
   }
 }
 ```
+
+Docker containers are not covered by this allowlist. Job containers run on a dedicated bridge-driver network (`ironclaw-jobs`) that isolates them from other containers on the host, and engine-v2 per-project sandbox containers use the default bridge; in both cases internet egress is unrestricted by the product, so limiting where containers can connect is a deployment responsibility — configure a firewall on the host (for example, nftables or DOCKER-USER rules).
 

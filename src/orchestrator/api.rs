@@ -152,8 +152,9 @@ impl OrchestratorApi {
                 state.token_store.clone(),
                 worker_auth_middleware,
             ))
-            // Unauthenticated routes (added after the layer).
-            .route("/health", get(health_check))
+            // Uniform 401 for every unmatched path: an unauthenticated peer
+            // must not be able to probe route shapes via 404-vs-401 diffs.
+            .fallback(reject_unauthenticated)
             .with_state(state)
     }
 
@@ -165,9 +166,12 @@ impl OrchestratorApi {
     ///
     /// On Linux, containers reach the host via the docker bridge gateway
     /// (`172.17.0.1`), which is NOT loopback. Binding to `127.0.0.1`
-    /// would reject container traffic. We bind to all interfaces instead
-    /// and rely on `worker_auth_middleware` (applied as a route_layer on
-    /// every `/worker/` endpoint) to reject unauthenticated requests.
+    /// would reject container traffic, so we bind the bridge gateway IP
+    /// (see `orchestrator_bind_addr`) — never `0.0.0.0` — and rely on
+    /// `worker_auth_middleware` (applied as a route_layer on every
+    /// `/worker/` endpoint) to reject unauthenticated requests. That IP
+    /// is still reachable from any container on any docker bridge, so the
+    /// per-job bearer token is the in-product access control.
     pub async fn start(
         state: OrchestratorState,
         port: u16,
@@ -189,8 +193,12 @@ impl OrchestratorApi {
 // All /worker/ handlers below are behind the worker_auth_middleware route_layer,
 // so they don't need to validate tokens themselves.
 
-async fn health_check() -> &'static str {
-    "ok"
+/// Fallback for unmatched paths. Empty-body 401, indistinguishable from a
+/// missing/invalid token on a real route, so unauthenticated peers learn
+/// nothing about which routes exist. Host-side liveness checks can
+/// TCP-connect instead of expecting a 200.
+async fn reject_unauthenticated() -> StatusCode {
+    StatusCode::UNAUTHORIZED
 }
 
 async fn get_job(
@@ -644,7 +652,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn health_requires_no_auth() {
+    async fn health_route_requires_auth() {
+        // /health was removed as an unauthenticated endpoint; it now falls
+        // through to the uniform 401 fallback like any other unmatched path.
         let state = test_state();
         let router = OrchestratorApi::router(state);
 
@@ -654,7 +664,57 @@ mod tests {
             .unwrap();
 
         let resp = router.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn unknown_route_returns_401_not_404() {
+        // Unmatched paths must not act as a route-shape oracle: probing
+        // yields the same 401 as an auth failure on a real route.
+        let state = test_state();
+        let router = OrchestratorApi::router(state);
+
+        let req = Request::builder()
+            .uri("/definitely/not/a/route")
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn malformed_job_id_returns_401_not_400() {
+        // A non-UUID job_id on a matched /worker route must be
+        // indistinguishable from a missing/invalid token.
+        let state = test_state();
+        let router = OrchestratorApi::router(state);
+
+        let req = Request::builder()
+            .uri("/worker/not-a-uuid/job")
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn unknown_route_401_even_with_valid_token() {
+        // The fallback must not accept tokens for non-routes.
+        let state = test_state();
+        let job_id = Uuid::new_v4();
+        let token = state.token_store.create_token(job_id).await;
+        let router = OrchestratorApi::router(state);
+
+        let req = Request::builder()
+            .uri("/nope")
+            .header("Authorization", format!("Bearer {}", token))
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

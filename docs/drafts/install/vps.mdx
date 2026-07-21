@@ -99,7 +99,7 @@ ironclaw onboard
 ## Step 4: Firewall Configuration
 
 <Warning>
-**Important:** IronClaw's orchestrator binds to `0.0.0.0:50051` on Linux for container communication. This port should **not** be exposed externally. The firewall configuration below includes rules to block external access to this port—do not add any UFW allow rules for `50051`.
+**Important:** IronClaw's orchestrator binds the docker bridge gateway IP (default `172.17.0.1:50051`) on Linux for container communication. This port should **not** be exposed externally, and any container on a docker bridge network can reach it (requests without a per-job token get `401`). The firewall configuration below includes rules to block external access to this port—do not add any UFW allow rules for `50051`.
 </Warning>
 
 ```bash

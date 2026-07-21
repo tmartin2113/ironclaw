@@ -454,9 +454,10 @@ async fn async_main() -> anyhow::Result<()> {
     };
 
     // ── Orchestrator / container job manager ────────────────────────────
-    // Orchestrator starts an internal HTTP API (default 0.0.0.0:50051) for
-    // sandbox worker communication.  Skip it entirely under --cli-only to
-    // honour the "no network listeners" contract.
+    // Orchestrator starts an internal HTTP API for sandbox worker
+    // communication (default: docker bridge gateway IP on Linux, loopback
+    // elsewhere, port 50051 — see orchestrator_bind_addr).  Skip it entirely
+    // under --cli-only to honour the "no network listeners" contract.
 
     let (container_job_manager, job_event_tx, prompt_queue, docker_status) = if enable_non_cli {
         let orch = ironclaw::orchestrator::setup_orchestrator(

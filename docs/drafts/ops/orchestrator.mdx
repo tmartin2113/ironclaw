@@ -12,8 +12,10 @@ This is an internal API. Worker containers receive a per-job bearer token during
 
 ## Base URL
 
+On Linux the orchestrator binds the docker bridge gateway IP (default `172.17.0.1`, override with `ORCHESTRATOR_BIND_IP`); on other platforms it binds loopback. Workers reach it as:
+
 ```
-http://localhost:50051
+http://host.docker.internal:50051
 ```
 
 ## Authentication
@@ -28,17 +30,12 @@ Tokens are scoped to specific job IDs and rejected if used for other jobs.
 
 ---
 
-## Health
+## Liveness
 
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| `GET` | `/health` | Liveness check — returns `200 OK` if orchestrator is running |
-
-### GET /health
+There is no unauthenticated health endpoint: every request without a valid per-job bearer token — including unknown paths — returns `401` with an empty body. To probe liveness from the host, check that the port accepts a TCP connection:
 
 ```bash
-curl -s http://localhost:50051/health
-# Response: "ok"
+nc -z 172.17.0.1 50051 && echo up
 ```
 
 ---

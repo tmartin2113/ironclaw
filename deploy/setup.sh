@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # VM bootstrap script for IronClaw on GCP Compute Engine.
 #
-# Run on a fresh Debian 12 VM after SSH:
+# Run on a fresh Debian 12 VM after SSH, from a copy of the deploy/
+# directory (the .service files must sit next to this script):
 #   sudo bash setup.sh
 #
 # Prerequisites:
@@ -16,6 +17,17 @@ if [ "$(id -u)" -ne 0 ]; then
   echo "ERROR: This script must be run as root (sudo bash setup.sh)"
   exit 1
 fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Preflight: verify the service units are present before installing anything.
+for service in cloud-sql-proxy.service ironclaw.service; do
+  if [ ! -f "${SCRIPT_DIR}/${service}" ]; then
+    echo "ERROR: ${SCRIPT_DIR}/${service} not found."
+    echo "Run this script from a copy of the deploy/ directory that includes the .service files."
+    exit 1
+  fi
+done
 
 echo "==> Installing Docker"
 apt-get update
@@ -36,8 +48,8 @@ echo "${CLOUD_SQL_PROXY_SHA256}  /usr/local/bin/cloud-sql-proxy" | sha256sum -c 
 chmod +x /usr/local/bin/cloud-sql-proxy
 
 echo "==> Installing systemd services"
-cp /tmp/deploy/cloud-sql-proxy.service /etc/systemd/system/
-cp /tmp/deploy/ironclaw.service /etc/systemd/system/
+cp "${SCRIPT_DIR}/cloud-sql-proxy.service" /etc/systemd/system/
+cp "${SCRIPT_DIR}/ironclaw.service" /etc/systemd/system/
 systemctl daemon-reload
 
 echo "==> Starting Cloud SQL Auth Proxy"
