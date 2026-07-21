@@ -299,6 +299,89 @@ impl ConversationStore for PgBackend {
             .get_conversation_source_channel(conversation_id)
             .await
     }
+
+    async fn upsert_heartbeat_state(
+        &self,
+        s: &crate::db::HeartbeatLiveness,
+    ) -> Result<(), DatabaseError> {
+        // heartbeat_state.agent_id is a native UUID column in PostgreSQL (same
+        // convention as memory_documents.agent_id), while the cross-backend
+        // `HeartbeatLiveness.agent_id` is a plain String so libSQL can store an
+        // arbitrary TEXT value. Parse to Uuid at the PG boundary rather than
+        // binding a String against a UUID column (which fails to serialize).
+        let agent_uuid: Option<Uuid> = s
+            .agent_id
+            .as_deref()
+            .map(Uuid::parse_str)
+            .transpose()
+            .map_err(|e| {
+                DatabaseError::Query(format!(
+                    "agent_id must be a valid UUID for the PostgreSQL backend: {e}"
+                ))
+            })?;
+        let conn = self
+            .pool()
+            .get()
+            .await
+            .map_err(|e| DatabaseError::Pool(e.to_string()))?;
+        conn.execute(
+            r#"INSERT INTO heartbeat_state
+                 (id, user_id, agent_id, last_run, next_run, interval_seconds, enabled, consecutive_failures)
+               VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7)
+               ON CONFLICT (user_id, agent_id) DO UPDATE SET
+                 last_run = EXCLUDED.last_run, next_run = EXCLUDED.next_run,
+                 interval_seconds = EXCLUDED.interval_seconds, enabled = EXCLUDED.enabled,
+                 consecutive_failures = EXCLUDED.consecutive_failures"#,
+            &[
+                &s.user_id,
+                &agent_uuid,
+                &s.last_run,
+                &s.next_run,
+                &(s.interval_seconds as i32),
+                &s.enabled,
+                &(s.consecutive_failures as i32),
+            ],
+        )
+        .await
+        .map_err(|e| DatabaseError::Query(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn get_heartbeat_state(
+        &self,
+        user_id: &str,
+        agent_id: Option<&str>,
+    ) -> Result<Option<crate::db::HeartbeatLiveness>, DatabaseError> {
+        // See upsert_heartbeat_state: agent_id is UUID-typed in PostgreSQL.
+        let agent_uuid: Option<Uuid> = agent_id.map(Uuid::parse_str).transpose().map_err(|e| {
+            DatabaseError::Query(format!(
+                "agent_id must be a valid UUID for the PostgreSQL backend: {e}"
+            ))
+        })?;
+        let conn = self
+            .pool()
+            .get()
+            .await
+            .map_err(|e| DatabaseError::Pool(e.to_string()))?;
+        // NULL-safe match on the nullable agent_id.
+        let row = conn
+            .query_opt(
+                r#"SELECT user_id, agent_id, last_run, next_run, interval_seconds, enabled, consecutive_failures
+                   FROM heartbeat_state WHERE user_id = $1 AND agent_id IS NOT DISTINCT FROM $2"#,
+                &[&user_id, &agent_uuid],
+            )
+            .await
+            .map_err(|e| DatabaseError::Query(e.to_string()))?;
+        Ok(row.map(|r| crate::db::HeartbeatLiveness {
+            user_id: r.get("user_id"),
+            agent_id: r.get::<_, Option<Uuid>>("agent_id").map(|u| u.to_string()),
+            last_run: r.get("last_run"),
+            next_run: r.get("next_run"),
+            interval_seconds: r.get::<_, i32>("interval_seconds") as i64,
+            enabled: r.get("enabled"),
+            consecutive_failures: r.get::<_, i32>("consecutive_failures") as i64,
+        }))
+    }
 }
 
 // ==================== JobStore ====================

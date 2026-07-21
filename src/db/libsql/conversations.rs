@@ -690,6 +690,71 @@ impl ConversationStore for LibSqlBackend {
             None => Ok(None),
         }
     }
+
+    async fn upsert_heartbeat_state(
+        &self,
+        s: &crate::db::HeartbeatLiveness,
+    ) -> Result<(), DatabaseError> {
+        let conn = self.connect().await?;
+        conn.execute(
+            "INSERT INTO heartbeat_state \
+               (id, user_id, agent_id, last_run, next_run, interval_seconds, enabled, consecutive_failures) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+             ON CONFLICT (user_id, agent_id) DO UPDATE SET \
+               last_run=excluded.last_run, next_run=excluded.next_run, \
+               interval_seconds=excluded.interval_seconds, enabled=excluded.enabled, \
+               consecutive_failures=excluded.consecutive_failures",
+            params![
+                Uuid::new_v4().to_string(),
+                s.user_id.clone(),
+                s.agent_id.clone().unwrap_or_default(),
+                fmt_ts(&s.last_run),
+                fmt_ts(&s.next_run),
+                s.interval_seconds,
+                if s.enabled { 1i64 } else { 0i64 },
+                s.consecutive_failures,
+            ],
+        )
+        .await
+        .map_err(|e| DatabaseError::Query(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn get_heartbeat_state(
+        &self,
+        user_id: &str,
+        agent_id: Option<&str>,
+    ) -> Result<Option<crate::db::HeartbeatLiveness>, DatabaseError> {
+        let conn = self.connect().await?;
+        let aid = agent_id.unwrap_or("");
+        let mut rows = conn
+            .query(
+                "SELECT user_id, agent_id, last_run, next_run, interval_seconds, enabled, consecutive_failures \
+                 FROM heartbeat_state WHERE user_id = ?1 AND agent_id = ?2",
+                params![user_id, aid],
+            )
+            .await
+            .map_err(|e| DatabaseError::Query(e.to_string()))?;
+        match rows
+            .next()
+            .await
+            .map_err(|e| DatabaseError::Query(e.to_string()))?
+        {
+            Some(row) => Ok(Some(crate::db::HeartbeatLiveness {
+                user_id: get_text(&row, 0),
+                agent_id: {
+                    let a = get_text(&row, 1);
+                    if a.is_empty() { None } else { Some(a) }
+                },
+                last_run: get_ts(&row, 2),
+                next_run: get_ts(&row, 3),
+                interval_seconds: get_i64(&row, 4),
+                enabled: get_i64(&row, 5) != 0,
+                consecutive_failures: get_i64(&row, 6),
+            })),
+            None => Ok(None),
+        }
+    }
 }
 
 #[cfg(test)]

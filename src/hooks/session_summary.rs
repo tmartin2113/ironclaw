@@ -371,6 +371,21 @@ mod tests {
         ) -> Result<Option<String>, crate::error::DatabaseError> {
             unimplemented!()
         }
+
+        async fn upsert_heartbeat_state(
+            &self,
+            _state: &crate::db::HeartbeatLiveness,
+        ) -> Result<(), crate::error::DatabaseError> {
+            unimplemented!()
+        }
+
+        async fn get_heartbeat_state(
+            &self,
+            _user_id: &str,
+            _agent_id: Option<&str>,
+        ) -> Result<Option<crate::db::HeartbeatLiveness>, crate::error::DatabaseError> {
+            unimplemented!()
+        }
     }
 
     // ── Mock LlmProvider ────────────────────────────────────────────

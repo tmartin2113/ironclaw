@@ -392,6 +392,18 @@ pub struct UserIdentityRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Liveness state for a heartbeat, persisted to the `heartbeat_state` table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeartbeatLiveness {
+    pub user_id: String,
+    pub agent_id: Option<String>,
+    pub last_run: chrono::DateTime<chrono::Utc>,
+    pub next_run: chrono::DateTime<chrono::Utc>,
+    pub interval_seconds: i64,
+    pub enabled: bool,
+    pub consecutive_failures: i64,
+}
+
 pub(crate) fn scoped_conversation_id(channel: &str, user_id: &str, scope: &str) -> Uuid {
     Uuid::parse_str(scope).unwrap_or_else(|_| {
         let mut seed = Vec::new();
@@ -527,6 +539,15 @@ pub trait ConversationStore: Send + Sync {
         &self,
         conversation_id: Uuid,
     ) -> Result<Option<String>, DatabaseError>;
+    /// Insert or update the liveness row for a heartbeat (unique on `(user_id, agent_id)`).
+    async fn upsert_heartbeat_state(&self, state: &HeartbeatLiveness) -> Result<(), DatabaseError>;
+    /// Look up the current liveness state for a heartbeat. Returns `None` if
+    /// no row exists yet for the given `(user_id, agent_id)` key.
+    async fn get_heartbeat_state(
+        &self,
+        user_id: &str,
+        agent_id: Option<&str>,
+    ) -> Result<Option<HeartbeatLiveness>, DatabaseError>;
 }
 
 #[async_trait]
