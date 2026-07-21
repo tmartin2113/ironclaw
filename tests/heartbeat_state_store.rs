@@ -96,14 +96,98 @@ async fn contract<D: ConversationStore>(db: &D) {
     );
 }
 
+/// The production heartbeat calls these store methods with `agent_id: None`
+/// (there's no per-agent heartbeat yet), so the None-keyed path is the real
+/// path and must upsert correctly: a second upsert on the same (user_id,
+/// NULL) key must UPDATE the existing row, never insert a duplicate.
+///
+/// Backend-specific row-count assertions ("exactly one row for this key")
+/// are done by the caller since raw SQL access differs per backend.
+async fn contract_none_agent_id<D: ConversationStore>(db: &D) {
+    let t0 = Utc.with_ymd_and_hms(2026, 7, 21, 12, 0, 0).unwrap();
+    let s = HeartbeatLiveness {
+        user_id: "hb-test-none".into(),
+        agent_id: None,
+        last_run: t0,
+        next_run: t0 + chrono::Duration::seconds(1800),
+        interval_seconds: 1800,
+        enabled: true,
+        consecutive_failures: 0,
+    };
+    db.upsert_heartbeat_state(&s).await.unwrap();
+    let got = db
+        .get_heartbeat_state("hb-test-none", None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.last_run, t0);
+    assert_eq!(got.consecutive_failures, 0);
+
+    // Upsert again with the same None key, a later last_run, and different
+    // consecutive_failures — must UPDATE the existing row, not insert a
+    // second one.
+    let t1 = t0 + chrono::Duration::seconds(1800);
+    let s2 = HeartbeatLiveness {
+        last_run: t1,
+        next_run: t1 + chrono::Duration::seconds(1800),
+        consecutive_failures: 3,
+        ..s.clone()
+    };
+    db.upsert_heartbeat_state(&s2).await.unwrap();
+    let got2 = db
+        .get_heartbeat_state("hb-test-none", None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got2.last_run, t1);
+    assert_eq!(got2.consecutive_failures, 3);
+}
+
 #[tokio::test]
 async fn pg_heartbeat_state_contract() {
     let Some(db) = pg().await else { return };
     contract(&db).await;
+
+    let c = db.pool().get().await.unwrap();
+    c.execute(
+        "DELETE FROM heartbeat_state WHERE user_id = $1",
+        &[&"hb-test-none"],
+    )
+    .await
+    .ok();
+    contract_none_agent_id(&db).await;
+    let row: i64 = c
+        .query_one(
+            "SELECT count(*) FROM heartbeat_state WHERE user_id = $1 AND agent_id IS NULL",
+            &[&"hb-test-none"],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        row, 1,
+        "expected exactly one (user_id, NULL agent_id) row after two None-keyed upserts"
+    );
 }
 
 #[tokio::test]
 async fn libsql_heartbeat_state_contract() {
     let (db, _d) = libsql().await;
     contract(&db).await;
+
+    contract_none_agent_id(&db).await;
+    let conn = db.connect().await.unwrap();
+    let mut rows = conn
+        .query(
+            "SELECT count(*) FROM heartbeat_state WHERE user_id = ?1 AND agent_id = ''",
+            libsql::params!["hb-test-none"],
+        )
+        .await
+        .unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    let count: i64 = row.get(0).unwrap();
+    assert_eq!(
+        count, 1,
+        "expected exactly one (user_id, '' agent_id) row after two None-keyed upserts"
+    );
 }

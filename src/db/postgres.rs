@@ -319,31 +319,66 @@ impl ConversationStore for PgBackend {
                     "agent_id must be a valid UUID for the PostgreSQL backend: {e}"
                 ))
             })?;
-        let conn = self
+        let interval_seconds = i32::try_from(s.interval_seconds)
+            .map_err(|e| DatabaseError::Query(format!("interval_seconds out of range: {e}")))?;
+        let consecutive_failures = i32::try_from(s.consecutive_failures).map_err(|e| {
+            DatabaseError::Query(format!("consecutive_failures out of range: {e}"))
+        })?;
+        let mut conn = self
             .pool()
             .get()
             .await
             .map_err(|e| DatabaseError::Pool(e.to_string()))?;
-        conn.execute(
-            r#"INSERT INTO heartbeat_state
-                 (id, user_id, agent_id, last_run, next_run, interval_seconds, enabled, consecutive_failures)
-               VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7)
-               ON CONFLICT (user_id, agent_id) DO UPDATE SET
-                 last_run = EXCLUDED.last_run, next_run = EXCLUDED.next_run,
-                 interval_seconds = EXCLUDED.interval_seconds, enabled = EXCLUDED.enabled,
-                 consecutive_failures = EXCLUDED.consecutive_failures"#,
-            &[
-                &s.user_id,
-                &agent_uuid,
-                &s.last_run,
-                &s.next_run,
-                &(s.interval_seconds as i32),
-                &s.enabled,
-                &(s.consecutive_failures as i32),
-            ],
-        )
-        .await
-        .map_err(|e| DatabaseError::Query(e.to_string()))?;
+        let tx = conn
+            .transaction()
+            .await
+            .map_err(|e| DatabaseError::Query(e.to_string()))?;
+        // PostgreSQL treats two NULL agent_id rows as non-conflicting for the
+        // purposes of `ON CONFLICT (user_id, agent_id)`, so an `INSERT ...
+        // ON CONFLICT DO UPDATE` silently inserts a duplicate row on the
+        // second upsert for a None-keyed (user_id, NULL) pair instead of
+        // updating the existing one. Use explicit update-then-insert with a
+        // NULL-safe `IS NOT DISTINCT FROM` match instead, wrapped in a
+        // transaction so the check-then-act is atomic.
+        let updated = tx
+            .execute(
+                r#"UPDATE heartbeat_state
+                     SET last_run = $3, next_run = $4, interval_seconds = $5,
+                         enabled = $6, consecutive_failures = $7
+                   WHERE user_id = $1 AND agent_id IS NOT DISTINCT FROM $2"#,
+                &[
+                    &s.user_id,
+                    &agent_uuid,
+                    &s.last_run,
+                    &s.next_run,
+                    &interval_seconds,
+                    &s.enabled,
+                    &consecutive_failures,
+                ],
+            )
+            .await
+            .map_err(|e| DatabaseError::Query(e.to_string()))?;
+        if updated == 0 {
+            tx.execute(
+                r#"INSERT INTO heartbeat_state
+                     (id, user_id, agent_id, last_run, next_run, interval_seconds, enabled, consecutive_failures)
+                   VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7)"#,
+                &[
+                    &s.user_id,
+                    &agent_uuid,
+                    &s.last_run,
+                    &s.next_run,
+                    &interval_seconds,
+                    &s.enabled,
+                    &consecutive_failures,
+                ],
+            )
+            .await
+            .map_err(|e| DatabaseError::Query(e.to_string()))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| DatabaseError::Query(e.to_string()))?;
         Ok(())
     }
 
