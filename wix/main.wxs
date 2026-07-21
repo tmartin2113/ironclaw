@@ -103,11 +103,9 @@
                       4. Uncomment the `ComponentRef` tag with the Id attribute value of "License"
                          further down in this file.
                     -->
-                    <!--
                     <Component Id='License' Guid='*'>
-                        <File Id='LicenseFile' Name='ChangeMe' DiskId='1' Source='C:\Path\To\File' KeyPath='yes'/>
+                        <File Id='LicenseFile' Name='LICENSE-MIT.txt' DiskId='1' Source='LICENSE-MIT' KeyPath='yes'/>
                     </Component>
-                    -->
 
                     <Directory Id='Bin' Name='bin'>
                         <Component Id='Path' Guid='F90B6EA6-87F7-499B-BB19-CF55DE1EB339' KeyPath='yes'>
@@ -151,11 +149,7 @@
             Display='expand'
             Absent='disallow'>
             
-            <!--
-              Uncomment the following `ComponentRef` tag to add the license
-              sidecar file to the installer.
-            -->
-            <!--<ComponentRef Id='License'/>-->
+            <ComponentRef Id='License'/>
 
             <ComponentRef Id='binary0'/>
             <ComponentRef Id='binary1'/>
@@ -174,13 +168,12 @@
 
         
         <!--
-          Uncomment the following `Icon` and `Property` tags to change the product icon.
-
           The product icon is the graphic that appears in the Add/Remove
-          Programs control panel for the application.
+          Programs control panel for the application. Generated from the
+          repo-root ironclaw.png (multi-size: 16-256 px).
         -->
-        <!--<Icon Id='ProductICO' SourceFile='wix\Product.ico'/>-->
-        <!--<Property Id='ARPPRODUCTICON' Value='ProductICO' />-->
+        <Icon Id='ProductICO' SourceFile='wix\ironclaw.ico'/>
+        <Property Id='ARPPRODUCTICON' Value='ProductICO' />
 
         <Property Id='ARPHELPLINK' Value='https://github.com/nearai/ironclaw'/>
         

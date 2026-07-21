@@ -52,7 +52,10 @@ repository = "https://github.com/nearai/ironclaw"
 [package.metadata.wix]
 upgrade-guid = "D0156E61-BA37-451E-8AB9-1A2ECCCFA48F"
 path-guid = "F90B6EA6-87F7-499B-BB19-CF55DE1EB339"
-license = false
+# Install LICENSE-MIT as a sidecar file next to the binaries (wired up in
+# wix/main.wxs via the `License` component). The click-through EULA dialog
+# stays disabled: it adds install friction without any legal need.
+license = "LICENSE-MIT"
 eula = false
 
 [dependencies]
@@ -357,9 +360,17 @@ allow-dirty = ["ci"]
 # CI backends to support
 ci = "github"
 # The installers to generate for each app
-installers = ["shell", "powershell", "npm", "msi"]
-# Publish jobs to run in CI
+installers = ["shell", "powershell", "npm", "msi", "homebrew"]
+# A GitHub repo to push Homebrew formulas to
+tap = "tmartin2113/homebrew-ironclaw"
+# Publish jobs to run in CI.
+# NOTE: deliberately empty — pushing the Homebrew formula to the tap
+# requires a `HOMEBREW_TAP_TOKEN` repo secret (a PAT with write access
+# to tmartin2113/homebrew-ironclaw). Once that secret exists, set
+# publish-jobs = ["homebrew"]. See docs/release-signing.md.
 publish-jobs = []
+# Generate GitHub build provenance attestations for release artifacts
+github-attestations = true
 # Target platforms to build apps for (Rust target-triple syntax)
 targets = [
     "aarch64-apple-darwin",

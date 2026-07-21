@@ -155,6 +155,20 @@ For **full release** (after modifying channel sources), run `./scripts/build-all
 
 </details>
 
+### Self-host with Docker Compose
+
+Prefer one command over installing Rust and PostgreSQL? The
+`docker-compose.selfhost.yml` stack runs the published container image next to
+a pgvector-enabled PostgreSQL, with named volumes for the database and agent
+state. The web gateway listens on `127.0.0.1:3000` by default — widen the port
+mapping in the compose file only if you mean to expose it.
+
+```bash
+cp deploy/selfhost.env.example selfhost.env
+# Edit selfhost.env: replace every CHANGE_ME and pick an LLM provider
+docker compose -f docker-compose.selfhost.yml up -d
+```
+
 ### Database Setup
 
 ```bash

@@ -76,3 +76,5 @@ tests/fixtures/llm_traces/live/*.log
 # Runtime MCP / SDD scratch artifacts (local only)
 .playwright-mcp/
 scratch-sdd/
+# Self-host compose secrets (copied from deploy/selfhost.env.example)
+selfhost.env

@@ -1,0 +1,52 @@
+# Self-host stack: IronClaw agent + PostgreSQL (pgvector).
+# The dev database lives in docker-compose.yml — this file is for running
+# the published image as a service.
+#
+# Quick start:
+#   cp deploy/selfhost.env.example selfhost.env
+#   # edit selfhost.env: replace every CHANGE_ME, pick an LLM provider
+#   docker compose -f docker-compose.selfhost.yml up -d
+
+services:
+  ironclaw:
+    # Pin a release for deterministic deployments, e.g.
+    #   IRONCLAW_IMAGE=ghcr.io/tmartin2113/ironclaw:v0.30.0 docker compose -f docker-compose.selfhost.yml up -d
+    image: ${IRONCLAW_IMAGE:-ghcr.io/tmartin2113/ironclaw:latest}
+    restart: unless-stopped
+    env_file: ./selfhost.env
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      # Local-only by default. To expose the gateway beyond this machine
+      # (reverse proxy, VPN, LAN), deliberately change this to "3000:3000" —
+      # and set GATEWAY_AUTH_TOKEN in selfhost.env to a strong secret first.
+      - "127.0.0.1:3000:3000"
+    volumes:
+      # Agent state: workspace, installed WASM tools/channels, settings.
+      - ironclaw_state:/home/ironclaw/.ironclaw
+    # No container healthcheck: the runtime image is debian slim without
+    # curl/wget, so there is nothing to probe the gateway with.
+    # `restart: unless-stopped` still recovers crashes.
+
+  db:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    # POSTGRES_PASSWORD comes from selfhost.env, shared with the app's
+    # DATABASE_URL. Postgres is intentionally NOT published to the host;
+    # the app reaches it on the compose network as "db:5432".
+    env_file: ./selfhost.env
+    environment:
+      POSTGRES_DB: ironclaw
+      POSTGRES_USER: ironclaw
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ironclaw -d ironclaw"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  pgdata:
+  ironclaw_state:
