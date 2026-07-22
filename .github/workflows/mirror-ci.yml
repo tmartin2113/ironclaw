@@ -1,0 +1,49 @@
+# CI for the private mirror (tmartin2113/ironclaw-mirror) — the deploy
+# lineage's first hosted gate. Runs the same quality gate as the local
+# pre-push hook (scripts/ci/quality_gate.sh: fmt + clippy correctness +
+# lib tests) on every push of the canonical branches.
+#
+# Scoped deliberately: only the deploy lineage + release branches, docs-only
+# pushes skipped, superseded runs cancelled — private-repo Actions minutes
+# are a finite budget.
+name: mirror-ci
+
+on:
+  push:
+    branches:
+      - feat/liveness-observability
+      - release/**
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+  workflow_dispatch:
+
+concurrency:
+  group: mirror-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.92 + wasm target
+        run: |
+          rustup toolchain install 1.92 --profile minimal --component rustfmt,clippy
+          rustup default 1.92
+          rustup target add wasm32-wasip2
+
+      - name: Install wasm-tools (for build.rs telegram channel)
+        run: |
+          curl -LsSf https://github.com/bytecodealliance/wasm-tools/releases/download/v1.226.0/wasm-tools-1.226.0-x86_64-linux.tar.gz \
+            | tar xz --strip-components=1 -C /usr/local/bin --wildcards '*/wasm-tools' \
+            || cargo install wasm-tools --locked
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Quality gate (fmt + clippy correctness + lib tests)
+        run: bash scripts/ci/quality_gate.sh
