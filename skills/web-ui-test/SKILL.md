@@ -12,9 +12,9 @@ activation:
     - test chat
     - web gateway test
   patterns:
-    - "test.*web.*ui"
-    - "test.*browser"
-    - "chrome.*extension.*test"
+    - "(?i)test.*web.*ui"
+    - "(?i)test.*browser"
+    - "(?i)chrome.*extension.*test"
 ---
 
 # Web UI Testing with Claude for Chrome
@@ -91,10 +91,18 @@ Wait for "Agent ironclaw ready and listening" in the logs before proceeding.
 
 ## Cleanup
 
-After testing, remove any test-installed skills:
+After testing, remove any test-installed skills. **Prefer the `skill_remove` tool** —
+`skill_remove(name="<skill-name>")` validates the target and removes exactly one
+installed skill:
+
+If you must fall back to the shell, NEVER run the command with an empty or unverified
+placeholder — an empty `<skill-name>` expands to `rm -rf ~/.ironclaw/installed_skills/`
+and wipes **every** installed skill. Confirm the name is a real, non-empty installed
+skill first:
 
 ```bash
-rm -rf ~/.ironclaw/installed_skills/<skill-name>
+name="<skill-name>"   # substitute a real installed-skill name
+[ -n "$name" ] && rm -rf ~/.ironclaw/installed_skills/"$name"
 ```
 
 Stop the server with Ctrl+C or by killing the process.

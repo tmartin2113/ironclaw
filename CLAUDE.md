@@ -315,7 +315,7 @@ Build the sandbox image: `docker build -f crates/Dockerfile.sandbox -t ironclaw/
 
 ## Workspace & Memory
 
-Persistent memory with hybrid search (FTS + vector via RRF). Four tools: `memory_search`, `memory_write`, `memory_read`, `memory_tree`. Identity files (AGENTS.md, SOUL.md, USER.md, IDENTITY.md) injected into system prompt. Heartbeat system runs proactive periodic execution (default: 30 minutes), reading `HEARTBEAT.md` and notifying via channel if findings. See `src/workspace/README.md`.
+Persistent memory with hybrid search (FTS + vector via RRF). Memory tools: `memory_search`, `memory_write`, `memory_read`, `memory_tree`. **Temporal knowledge graph** (`src/tools/builtin/kg.rs`, dual-backend PostgreSQL + libSQL): `kg_assert`, `kg_query`, `kg_invalidate`, `kg_timeline`, `kg_stats` for durable, time-aware facts with validity intervals. **Episodic memory** injects a recent-conversation digest (`memory/recent.md`) into the system prompt so context carries across sessions. Identity files (AGENTS.md, SOUL.md, USER.md, IDENTITY.md) injected into system prompt. Heartbeat system runs proactive periodic execution (default: 30 minutes), reading `HEARTBEAT.md` and notifying via channel if findings. See `src/workspace/README.md`.
 
 ## Debugging
 

@@ -15,11 +15,11 @@ activation:
     - manage my
     - track this
   patterns:
-    - "can you.*handle"
-    - "I need (help|someone) to"
-    - "take over"
-    - "set up a reminder"
-    - "follow up on"
+    - "(?i)can you.*handle"
+    - "(?i)I need (help|someone) to"
+    - "(?i)take over"
+    - "(?i)set up a reminder"
+    - "(?i)follow up on"
   tags:
     - personal-assistant
     - task-management

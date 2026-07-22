@@ -173,7 +173,7 @@ After confirming with the user, write the setup completion marker so this skill 
 ```
 memory_write(
   target: "projects/commitments/.content-creator-setup-complete",
-  content: "# Content Creator Setup Complete\n\nCompleted: <today's UTC date>\n\nMissions installed: creator-triage, creator-digest, creator-idea-resurface"
+  content: "# Content Creator Setup Complete\n\nCompleted: <today's UTC date>\n\nMissions installed: commitment-triage, commitment-digest, creator-idea-resurface"
 )
 ```
 

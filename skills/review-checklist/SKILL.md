@@ -4,10 +4,10 @@ version: 0.1.0
 description: Pre-merge review checklist based on recurring AI reviewer feedback patterns
 activation:
   patterns:
-    - "review.*checklist"
-    - "ready to merge"
-    - "pre-merge check"
-    - "check.*before.*merge"
+    - "(?i)review.*checklist"
+    - "(?i)ready to merge"
+    - "(?i)pre-merge check"
+    - "(?i)check.*before.*merge"
   keywords:
     - review
     - checklist

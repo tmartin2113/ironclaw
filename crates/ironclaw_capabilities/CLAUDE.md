@@ -8,3 +8,5 @@
 - Approval resume must validate and claim the matching fingerprinted lease before dispatch.
 - Authorization denial or unsupported/failed obligations must fail before runtime dispatch, process start, or approval lease claim.
 - Keep obligation handling behind a seam; built-in obligation implementations belong in later host-runtime/obligation slices.
+
+> **Deployed-gate note:** this crate is the **Reborn-track** authority path. The currently-deployed agent's runtime approval/authorization gate is enforced in `src/tools/tool.rs` (host-effect tool block, `is_blocked`), `src/tools/autonomy.rs` (`AUTONOMOUS_TOOL_DENYLIST`), and `src/agent/dispatcher.rs` — both layers run for every invocation that reaches dispatch (see `src/agent/CLAUDE.md`). Don't assume this crate is the sole gate for the shipped binary.

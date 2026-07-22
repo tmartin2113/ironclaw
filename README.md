@@ -77,6 +77,8 @@ IronClaw is the AI assistant you can actually trust with your personal and profe
 ### Persistent Memory
 
 - **Hybrid Search** - Full-text + vector search using Reciprocal Rank Fusion
+- **Temporal Knowledge Graph** - Durable, time-aware facts with validity intervals (`kg_assert` / `kg_query` / `kg_timeline`), backed by PostgreSQL or libSQL
+- **Episodic Memory** - A recent-conversation digest is injected into the system prompt so context carries across sessions
 - **Workspace Filesystem** - Flexible path-based storage for notes, logs, and context
 - **Identity Files** - Maintain consistent personality and preferences across sessions
 

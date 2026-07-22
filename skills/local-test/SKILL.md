@@ -13,10 +13,10 @@ activation:
     - spin up test
     - test container
   patterns:
-    - "test.*local"
-    - "docker.*test"
-    - "spin.*up.*test"
-    - "test.*changes.*docker"
+    - "(?i)test.*local"
+    - "(?i)docker.*test"
+    - "(?i)spin.*up.*test"
+    - "(?i)test.*changes.*docker"
   max_context_tokens: 3000
 ---
 

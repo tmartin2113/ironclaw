@@ -153,7 +153,7 @@ After confirming with the user, write the setup completion marker so this skill 
 ```
 memory_write(
   target: "projects/commitments/.trader-setup-complete",
-  content: "# Trader Setup Complete\n\nCompleted: <today's UTC date>\n\nMissions installed: trader-triage, trader-pre-market, trader-post-market, trader-weekly-review"
+  content: "# Trader Setup Complete\n\nCompleted: <today's UTC date>\n\nMissions installed: commitment-triage, commitment-digest, trader-weekly-review"
 )
 ```
 

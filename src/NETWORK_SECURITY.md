@@ -2,7 +2,7 @@
 
 This document catalogs every network-facing surface in IronClaw, its authentication mechanism, bind address, security controls, and known findings. Use this as the authoritative reference during code reviews that touch network-facing code.
 
-**Last updated:** 2026-02-18
+**Last updated:** 2026-07-21
 
 ---
 
@@ -32,9 +32,9 @@ IronClaw operates across four trust boundaries:
 |----------|-------------|-------------|----------------|----------------|--------|
 | Web Gateway | 3000 | `127.0.0.1` | Bearer token (constant-time) | `GATEWAY_HOST`, `GATEWAY_PORT`, `GATEWAY_AUTH_TOKEN` | `server.rs` — `start_server()` |
 | HTTP Webhook Server | 8080 | `0.0.0.0` | Shared secret (body field) | `HTTP_HOST`, `HTTP_PORT`, `HTTP_WEBHOOK_SECRET` | `webhook_server.rs` — `start()` |
-| Orchestrator Internal API | 50051 | `127.0.0.1` (macOS/Win) / `0.0.0.0` (Linux) | Per-job bearer token (constant-time) | `ORCHESTRATOR_PORT` | `api.rs` — `OrchestratorApi::start()` |
+| Orchestrator Internal API | 50051 | `127.0.0.1` (macOS/Win) / `172.17.0.1` Docker-bridge gateway (Linux) | Per-job bearer token (constant-time) | `ORCHESTRATOR_PORT`, `ORCHESTRATOR_BIND_IP` | `api.rs` — `orchestrator_bind_addr()` |
 | OAuth Callback Listener | 9876 | `127.0.0.1` | None (ephemeral, 5-min timeout) | N/A (hardcoded) | `src/auth/oauth.rs` — `bind_callback_listener()` |
-| Sandbox HTTP Proxy | OS-assigned (ephemeral) | `127.0.0.1` | None (loopback only) | N/A (auto-assigned) | `proxy/http.rs` — `SandboxProxy::start()` |
+| ~~Sandbox HTTP Proxy~~ | — | — | — | — | **REMOVED 2026-07-15 (`a95f1376`)** — superseded by the host kernel firewall (see §5) |
 
 ---
 
@@ -199,11 +199,11 @@ Shutdown is triggered via a `oneshot::Sender` stored on the `WebhookServer` stru
 Platform-dependent:
 
 - **macOS / Windows**: `127.0.0.1:<port>` — Docker Desktop routes `host.docker.internal` through its VM to `127.0.0.1`
-- **Linux**: `0.0.0.0:<port>` — containers reach the host via the Docker bridge gateway (`172.17.0.1`), which is not loopback
+- **Linux**: `172.17.0.1:<port>` — binds the **Docker bridge gateway IP**, not `0.0.0.0`. Containers reach the host via the bridge gateway (which is not loopback), but the credential-injection API is not exposed to other host interfaces or the LAN. Override with `ORCHESTRATOR_BIND_IP`. A regression test (`orchestrator_bind_is_not_all_interfaces`) asserts the bind is never all-interfaces.
 
 Default port: `50051`.
 
-**Reference:** `src/orchestrator/api.rs` — `OrchestratorApi::start()`, platform-conditional bind address block
+**Reference:** `src/orchestrator/api.rs` — `orchestrator_bind_addr()` (bind resolution) and `OrchestratorApi::start()`
 
 ### Authentication
 
@@ -306,61 +306,44 @@ Implicit. The listener is a raw `TcpListener` (not axum) inside a `tokio::time::
 
 ---
 
-## 5. Sandbox HTTP Proxy
+## 5. Sandbox Egress (host-firewall enforced) — the in-process proxy was REMOVED
 
-**Source:** `src/sandbox/proxy/http.rs`, `src/sandbox/proxy/allowlist.rs`, `src/sandbox/proxy/policy.rs`
+> **Changed 2026-07-15 (commit `a95f1376`).** The former in-process `SandboxProxy`
+> (`src/sandbox/proxy/`) and `src/sandbox/manager.rs` were **deleted**. There is no
+> longer an HTTP/HTTPS proxy inside the process filtering Docker-sandbox egress, and no
+> in-process domain allowlist for that lane. Do not review against `SandboxProxy` — it
+> does not exist. `grep -r SandboxProxy src/ crates/` returns only this document.
 
-### Bind Address
+### What enforces sandbox egress now
 
-Always binds to **`127.0.0.1`** (localhost only). Port is OS-assigned (port `0`, ephemeral). Falls back to `[::1]` (IPv6 loopback) if IPv4 is unavailable.
+Docker-sandbox network egress is enforced by a **host kernel firewall**, not the
+IronClaw binary:
 
-Both IPv4 and IPv6 loopback addresses are security-equivalent — they are only reachable from the local machine.
+- **nftables** owner-match on the sandbox uid + the `DOCKER-USER` chain (one-way
+  isolation: sandboxed workloads get outbound internet but cannot reach the host LAN,
+  the tailnet, Postgres, or sibling containers).
+- See the module note in `src/sandbox/mod.rs` and the operator firewall provisioning.
 
-**Reference:** `src/sandbox/proxy/http.rs` — `SandboxProxy::start()`, `TcpListener::bind("127.0.0.1:0")`
+**Important for reviewers:** this firewall is **host provisioning, not a binary
+control.** A fresh install / a host without the nftables rules does **not** inherit
+egress filtering for Docker sandboxes. Treat "sandbox egress is contained" as an
+operator responsibility, not a guarantee the shipped code makes.
 
-### Purpose
+### Where in-process allowlisting / credential injection still lives
 
-Acts as an HTTP/HTTPS proxy for Docker sandbox containers. Containers are configured with `http_proxy` / `https_proxy` environment variables pointing to this proxy, so all outbound HTTP traffic is routed through it.
+- **WASM tool lane** (separate from Docker sandboxes) keeps a real in-process HTTP
+  endpoint allowlist: `src/tools/wasm/allowlist.rs` (`AllowlistValidator`) — see
+  *Egress Controls → WASM Tool HTTP Requests* below.
+- **Credential injection** for outbound requests is done by the host runtime egress
+  pipeline: `crates/ironclaw_host_runtime/src/egress/credential.rs` (secrets zeroized
+  on drop), and for the WASM lane by `src/tools/wasm/credential_injector.rs`. Raw
+  credential values never enter a container's environment or filesystem.
+- **Per-job container credentials** are served on demand via the orchestrator's
+  `/worker/{job_id}/credentials` endpoint (see §3).
 
-### Domain Allowlisting
+### Docker container hardening (still current)
 
-All requests are validated against a domain allowlist before being forwarded:
-
-- **Empty allowlist = deny all** (fail-closed default)
-- Supports exact matches and wildcard patterns (`*.example.com`)
-- Validates URL scheme (HTTP/HTTPS only, rejects `ftp://`, `file://`, etc.)
-
-**Reference:** `src/sandbox/proxy/allowlist.rs` — `DomainAllowlist` struct, `is_allowed()` method
-
-### HTTPS Tunneling (CONNECT)
-
-- CONNECT requests for HTTPS tunneling are subject to the same allowlist
-- **30-minute timeout** on established tunnels to prevent indefinite holds
-- **No MITM**: the proxy cannot inspect or inject credentials into HTTPS traffic (by design — containers that need credentials must use the orchestrator's `/worker/{job_id}/credentials` endpoint)
-
-**Reference:** `src/sandbox/proxy/http.rs` — `handle_connect()` function
-
-### Credential Injection (HTTP only)
-
-For plain HTTP requests to allowed hosts, the proxy can inject credentials:
-
-- Bearer tokens in `Authorization` header
-- Custom headers (e.g., `X-API-Key`)
-- Query parameters
-- Credentials are resolved at request time from the encrypted secrets store
-- Credentials never enter the container's environment or filesystem
-
-**Reference:** `src/sandbox/proxy/http.rs` — credential injection block in `handle_request()`
-
-### Hop-by-Hop Header Filtering
-
-The proxy strips hop-by-hop headers to prevent header-based attacks: `connection`, `keep-alive`, `proxy-authenticate`, `proxy-authorization`, `te`, `trailers`, `transfer-encoding`, `upgrade`.
-
-**Reference:** `src/sandbox/proxy/http.rs` — `is_hop_by_hop_header()`
-
-### Docker Container Security
-
-Containers that use the proxy are configured with defense-in-depth:
+The container-level defense-in-depth is unchanged by the proxy removal:
 
 | Control | Setting | Reference |
 |---------|---------|-----------|
@@ -368,17 +351,11 @@ Containers that use the proxy are configured with defense-in-depth:
 | Privilege escalation | `no-new-privileges:true` | `src/sandbox/container.rs` — `security_opt` |
 | Root filesystem | Read-only (except FullAccess policy) | `src/sandbox/container.rs` — `readonly_rootfs` |
 | User | Non-root (UID 1000:1000) | `src/sandbox/container.rs` — `user` field |
-| Network | Bridge mode (isolated) | `src/sandbox/container.rs` — `network_mode` |
+| Network | Bridge mode (isolated) + host nftables egress rules | `src/sandbox/container.rs` — `network_mode` |
 | Tmpfs | `/tmp` (512 MB), `/home/sandbox/.cargo/registry` (1 GB) | `src/sandbox/container.rs` — `tmpfs` block |
 | Auto-remove | Enabled | `src/sandbox/container.rs` — `auto_remove` |
 | Output limits | Configurable max stdout/stderr | `src/sandbox/container.rs` — `collect_logs()` |
 | Timeout | Enforced with forced container removal | `src/sandbox/container.rs` — `tokio::time::timeout` in `run()` |
-
-### Graceful Shutdown
-
-Shutdown is triggered via a `oneshot::Sender` stored on the proxy. The accept loop uses `tokio::select!` to race `listener.accept()` against the shutdown signal. The `stop()` method fires the signal; the loop breaks on the next iteration. Note: `stop()` does not await a join handle, so there is no drain-and-wait for in-flight connections.
-
-**Reference:** `src/sandbox/proxy/http.rs` — `stop()` method, `tokio::select!` loop
 
 ---
 
@@ -435,14 +412,9 @@ This is by design: MCP server URLs come from **operator-controlled configuration
 
 **Reference:** `src/tools/mcp/client.rs` — `reqwest::Client` builder
 
-### Sandbox Domain Allowlists
+### Sandbox Egress (host firewall, not an in-process allowlist)
 
-Sandbox containers route all HTTP traffic through the proxy, which enforces a domain allowlist. The allowlist is built from:
-
-1. A default set of domains (`src/sandbox/config.rs` — `default_allowlist()`)
-2. Additional domains from `SANDBOX_EXTRA_DOMAINS` env var (comma-separated)
-
-**Reference:** `src/config.rs` — sandbox allowlist assembly
+Docker-sandbox containers no longer route HTTP through an in-process proxy (that lane was removed 2026-07-15 — see §5). Their egress is contained by the **host nftables firewall** (owner-match on the sandbox uid + `DOCKER-USER` chain), which is host provisioning rather than a binary-enforced allowlist. The WASM tool lane keeps its own in-process endpoint allowlist (`src/tools/wasm/allowlist.rs`) — see *WASM Tool HTTP Requests* above.
 
 ---
 
@@ -454,7 +426,6 @@ Sandbox containers route all HTTP traffic through the proxy, which enforces a do
 | Webhook shared secret | Yes | HTTP webhook (`ct_eq` comparison) | `src/channels/http.rs` — `webhook_handler()` |
 | Per-job bearer token | Yes | Orchestrator worker API | `src/orchestrator/auth.rs` — `TokenStore::validate()` |
 | OAuth callback | N/A | CLI OAuth flow (no auth, loopback-only) | `src/auth/oauth.rs` — `bind_callback_listener()` |
-| Sandbox proxy | N/A | No auth (loopback-only, ephemeral) | `src/sandbox/proxy/http.rs` — `SandboxProxy::start()` |
 
 ---
 
@@ -468,14 +439,6 @@ Sandbox containers route all HTTP traffic through the proxy, which enforces a do
 **Details:** None of the listeners terminate TLS. All communication is plain HTTP.
 **Mitigation:** The web gateway and OAuth callback bind to loopback by default. For production, users are expected to front the gateway with a reverse proxy (nginx, Caddy) or tunnel (Cloudflare, ngrok) that provides TLS.
 **Recommendation:** Document the requirement for a TLS-terminating reverse proxy in deployment guides.
-
-#### F-3. Orchestrator binds to `0.0.0.0` on Linux
-
-**Severity:** Medium
-**Location:** `src/orchestrator/api.rs` — platform-conditional bind in `OrchestratorApi::start()`
-**Details:** On Linux, the orchestrator API binds to all interfaces because Docker containers reach the host via the bridge gateway (`172.17.0.1`), not loopback. This means the API is reachable from any network interface on the host.
-**Mitigation:** All `/worker/*` endpoints require per-job bearer tokens (constant-time, cryptographically random). The `/health` endpoint is the only unauthenticated route and returns only `"ok"`. Firewall rules should block external access to port 50051.
-**Recommendation:** Document firewall requirements for Linux deployments. Consider binding to the Docker bridge IP (`172.17.0.1`) instead of `0.0.0.0`.
 
 #### F-6. WebSocket/SSE connection limit
 
@@ -506,6 +469,12 @@ Sandbox containers route all HTTP traffic through the proxy, which enforces a do
 **Severity:** Low
 **Location:** `src/channels/http.rs` — `webhook_handler()`
 **Status:** Resolved — webhook secret now uses `subtle::ConstantTimeEq` (`ct_eq`), consistent with web gateway and orchestrator auth.
+
+#### F-3. ~~Orchestrator binds to `0.0.0.0` on Linux~~ (Resolved)
+
+**Severity:** Medium
+**Location:** `src/orchestrator/api.rs` — `orchestrator_bind_addr()`
+**Status:** Resolved — on Linux the orchestrator now binds the **Docker bridge gateway IP** (`172.17.0.1`), never `0.0.0.0`, so the credential-injection API is reachable by containers via the bridge but not exposed to other host interfaces or the LAN. Overridable via `ORCHESTRATOR_BIND_IP`. A regression test (`orchestrator_bind_is_not_all_interfaces`) asserts the bind is never all-interfaces. Defense-in-depth: the host nftables `INPUT` chain also drops external access to `:50051`.
 
 #### F-4. ~~HTTP webhook server binds to `0.0.0.0` by default~~ (Resolved)
 

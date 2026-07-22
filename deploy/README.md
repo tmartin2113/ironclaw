@@ -2,9 +2,14 @@
 
 Map of every supported install path. Pick one.
 
-## 1. Installers (easiest)
+## 1. Installers (easiest — once releases are published)
 
-Prebuilt binaries and installers are published on
+> **Status:** no GitHub Release has been cut for this fork yet, so the installer
+> URLs below currently 404. Until the first release is published, use **path 2
+> (build from source)** — it is the working path today. Once releases exist, the
+> commands below become the easiest option.
+
+Prebuilt binaries and installers are (will be) published on
 [GitHub Releases](https://github.com/tmartin2113/ironclaw/releases):
 
 - **macOS / Linux / WSL:** `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/tmartin2113/ironclaw/releases/latest/download/ironclaw-installer.sh | sh`

@@ -30,13 +30,15 @@ The shell tool scrubs sensitive env vars before executing commands. The sanitize
 
 | Policy | Filesystem | Network |
 |--------|-----------|---------|
-| ReadOnly | Read-only workspace | Allowlisted domains |
-| WorkspaceWrite | Read-write workspace | Allowlisted domains |
-| FullAccess | Full filesystem | Unrestricted |
+| ReadOnly | Read-only workspace | Host-firewall enforced (see below) |
+| WorkspaceWrite | Read-write workspace | Host-firewall enforced (see below) |
+| FullAccess | Full filesystem | Host-firewall enforced (see below) |
+
+Docker-sandbox egress is **not** filtered by an in-process proxy. The former `src/sandbox/proxy/` + `manager.rs` were deleted 2026-07-15 (commit `a95f1376`) once a **host kernel firewall** (nftables owner-match on the sandbox uid + `DOCKER-USER` chain) superseded them — see `src/sandbox/mod.rs`. A fresh install does **not** inherit that firewall; it is host-provisioning, not something the binary enforces. The one *in-process* HTTP allowlist that still ships is for the **WASM tool lane** (`src/tools/wasm/allowlist.rs`), which is a separate path from Docker sandboxes.
 
 ## Zero-Exposure Credential Model
 
-Secrets are stored encrypted on the host and injected into HTTP requests by the proxy at transit time. Container processes never see raw credential values.
+Secrets are stored encrypted on the host and injected into outbound requests at transit time by the host runtime egress pipeline (`crates/ironclaw_host_runtime/src/egress/credential.rs`, zeroized on drop) and, for the WASM lane, by `src/tools/wasm/credential_injector.rs`. For sandboxed containers, per-job credentials are served on demand via the orchestrator's `/worker/{job_id}/credentials` endpoint. In every path the raw credential values never enter the container's environment or filesystem.
 
 ## Every New Ingress Scans Before Storage or LLM
 

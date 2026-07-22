@@ -23,13 +23,15 @@ activation:
     - digest
     - review daily
     - weekly review
+  # NOTE: max 5 patterns are honored (MAX_PATTERNS_PER_SKILL); extras are silently
+  # dropped at parse time. Keep this list at 5. "I keep forgetting/having to" is
+  # covered by the `keep forgetting` / `always have to` keywords above.
   patterns:
-    - "I (always|usually|often|regularly) (check|do|look at|review)"
-    - "every (morning|evening|week|day|monday|friday)"
-    - "I (wish|want) (I|it) (could|would) (automatically|auto)"
-    - "is there a way to (auto|schedule|set up)"
-    - "can you (check|monitor|watch|track).*for me"
-    - "I keep (forgetting|missing|having to)"
+    - "(?i)I (always|usually|often|regularly) (check|do|look at|review)"
+    - "(?i)every (morning|evening|week|day|monday|friday)"
+    - "(?i)I (wish|want) (I|it) (could|would) (automatically|auto)"
+    - "(?i)is there a way to (auto|schedule|set up)"
+    - "(?i)can you (check|monitor|watch|track).*for me"
   tags:
     - automation
     - scheduling
