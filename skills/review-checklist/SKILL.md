@@ -8,10 +8,11 @@ activation:
     - "(?i)ready to merge"
     - "(?i)pre-merge check"
     - "(?i)check.*before.*merge"
+  # Bare "review"/"merge" removed to stop spurious co-firing with code-review
+  # (general reviewer) and review-readiness (merge status). The patterns above
+  # still catch "review checklist" / "ready to merge" / "check before merge".
   keywords:
-    - review
     - checklist
-    - merge
     - pre-merge
   max_context_tokens: 1500
 ---

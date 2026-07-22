@@ -13,7 +13,6 @@ activation:
     - schedule
     - plan my
     - manage my
-    - track this
   patterns:
     - "(?i)can you.*handle"
     - "(?i)I need (help|someone) to"

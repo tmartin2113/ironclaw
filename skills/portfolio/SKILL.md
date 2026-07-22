@@ -29,9 +29,6 @@ activation:
     - defi
     - finance
   max_context_tokens: 4000
-requires:
-  tools:
-    - portfolio
 ---
 
 # Portfolio Keeper
