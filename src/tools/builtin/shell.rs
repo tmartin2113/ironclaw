@@ -400,8 +400,14 @@ fn classify_segment_depth(segment: &str, depth: usize) -> RiskLevel {
     // whole classifier on it and take the max.
     if let Some(inner) = peel_once(&norm) {
         let inner = inner.trim();
-        if inner.is_empty() || inner == norm {
+        if inner == norm {
             return direct;
+        }
+        // A wrapper whose payload peeled to nothing (e.g. `env --split-string=`,
+        // `sh -c ""`) is opaque, not benign: stay conservative at ≥ Medium
+        // rather than falling back to the wrapper command's own low risk. (C2)
+        if inner.is_empty() {
+            return direct.max(RiskLevel::Medium);
         }
         return direct.max(classify_command_risk_depth(inner, depth + 1));
     }
@@ -421,6 +427,17 @@ fn classify_effective(segment: &str) -> RiskLevel {
     let rest: Vec<&str> = toks.collect();
 
     if argv0 == "rm" && rm_flags_destructive(&rest) {
+        return RiskLevel::High;
+    }
+
+    // `sort --compress-program=X` runs X as an external helper — an exec bypass
+    // that the LOW-risk `sort` entry below would otherwise wave through. Ported
+    // from upstream nearai/ironclaw #4869 (sort_invokes_external_helper). (C2)
+    if argv0 == "sort"
+        && rest
+            .iter()
+            .any(|t| *t == "--compress-program" || t.starts_with("--compress-program="))
+    {
         return RiskLevel::High;
     }
 
@@ -556,6 +573,29 @@ fn strip_outer_quotes(s: &str) -> &str {
 /// command, returning the inner command line to re-classify — or `None` when the
 /// segment is a plain command with nothing to peel. `segment` must be
 /// whitespace-normalized (see [`normalize_ws`]).
+/// Index just past a single shell argument starting at `k`, accounting for a
+/// quoted value our whitespace tokenizer split across tokens (e.g. `"echo safe"`
+/// becomes `"echo`, `safe"`). Used to skip an option's argument reliably.
+fn skip_arg(toks: &[&str], k: usize) -> usize {
+    let Some(first) = toks.get(k) else { return k };
+    let quote = if first.starts_with('"') {
+        '"'
+    } else if first.starts_with('\'') {
+        '\''
+    } else {
+        return k + 1; // unquoted: exactly one token
+    };
+    // already closed on the same token (`"x"`)?
+    if first.len() >= 2 && first.ends_with(quote) {
+        return k + 1;
+    }
+    let mut j = k + 1;
+    while j < toks.len() && !toks[j].ends_with(quote) {
+        j += 1;
+    }
+    (j + 1).min(toks.len())
+}
+
 fn peel_once(segment: &str) -> Option<String> {
     let toks: Vec<&str> = segment.split_whitespace().collect();
     let mut i = 0;
@@ -573,11 +613,33 @@ fn peel_once(segment: &str) -> Option<String> {
         // payload string.
         "eval" => Some(strip_outer_quotes(&join_from(&toks, i + 1)).to_string()),
         "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash" => {
+            // The real command is the argument to `-c`. `-c` may be bundled into
+            // a short-flag cluster (`bash -lc "…"`, `-ic`), and `--rcfile FILE` /
+            // `--init-file FILE` carry a file argument that must be skipped, or a
+            // destructive payload behind `-lc`/`--rcfile` hides at Medium. (C2,
+            // hardened per upstream nearai/ironclaw #4869)
             let after = &toks[i + 1..];
-            after
-                .iter()
-                .position(|t| *t == "-c")
-                .map(|cpos| strip_outer_quotes(&join_from(&toks, i + 1 + cpos + 1)).to_string())
+            let mut k = 0;
+            while k < after.len() {
+                let t = after[k];
+                if t == "--rcfile" || t == "--init-file" {
+                    k = skip_arg(after, k + 1);
+                    continue;
+                }
+                match t.strip_prefix('-') {
+                    // short-flag cluster (not a `--long`) containing `c`: the
+                    // command string is the next token.
+                    Some(flags) if !t.starts_with("--") && flags.contains('c') => {
+                        return Some(strip_outer_quotes(&join_from(after, k + 1)).to_string());
+                    }
+                    Some(_) => {
+                        k += 1;
+                    }
+                    // a non-flag token before any `-c`: not a `-c` invocation.
+                    None => break,
+                }
+            }
+            None
         }
         "xargs" => {
             let j = skip_flags(
@@ -590,9 +652,35 @@ fn peel_once(segment: &str) -> Option<String> {
         // Self-dropping runner prefixes: drop the wrapper (and its option flags)
         // and re-classify whatever command follows.
         "env" => {
+            // Drop `env` and its options to expose the delegated command.
+            // Options that take a SEPARATE argument must skip both tokens, or the
+            // argument is mistaken for the command (`env --unset PATH rm -rf`).
+            // `-S`/`--split-string` is special: its single argument is itself a
+            // full command line. (hardened per upstream nearai/ironclaw #4869)
             let mut j = i + 1;
-            while let Some(t) = toks.get(j) {
-                if *t == "-u" {
+            while let Some(&t) = toks.get(j) {
+                // -S / --split-string: the argument is a whole command line.
+                // Handles the separated (`-S "cmd"`), adjacent (`-S'cmd'`), and
+                // `--split-string=cmd` forms — reconstruct from the joined
+                // remainder so quoted payloads with spaces survive our
+                // whitespace tokenization.
+                if t == "-S" || t == "--split-string" {
+                    return Some(strip_outer_quotes(&join_from(&toks, j + 1)).to_string());
+                }
+                if t.starts_with("-S") || t.starts_with("--split-string=") {
+                    let joined = join_from(&toks, j);
+                    let payload = joined
+                        .strip_prefix("--split-string=")
+                        .or_else(|| joined.strip_prefix("-S"))
+                        .unwrap_or(&joined)
+                        .trim();
+                    return Some(strip_outer_quotes(payload).to_string());
+                }
+                // Options carrying a separate argument.
+                if matches!(
+                    t,
+                    "-u" | "--unset" | "-C" | "--chdir" | "-P" | "-a" | "--argv0"
+                ) {
                     j += 2;
                 } else if t.starts_with('-') || is_assignment(t) {
                     j += 1;
@@ -619,7 +707,13 @@ fn peel_once(segment: &str) -> Option<String> {
             &toks,
             skip_flags(&toks, i + 1, &["-i", "-o", "-e"]),
         )),
-        "nohup" | "setsid" | "command" | "exec" | "time" | "builtin" => {
+        // `time -o FILE cmd` / `time -f FMT cmd`: the reporting flags carry an
+        // argument that must not be read as the command. (per upstream #4869)
+        "time" => Some(join_from(
+            &toks,
+            skip_flags(&toks, i + 1, &["-o", "--output", "-f", "--format"]),
+        )),
+        "nohup" | "setsid" | "command" | "exec" | "builtin" => {
             Some(join_from(&toks, skip_flags(&toks, i + 1, &[])))
         }
         // Not a wrapper: only worth re-classifying if we peeled assignments off.
