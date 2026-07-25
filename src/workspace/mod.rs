@@ -501,6 +501,13 @@ const HEARTBEAT_SEED: &str = include_str!("seeds/HEARTBEAT.md");
 /// Default template seeded into TOOLS.md on first access.
 const TOOLS_SEED: &str = include_str!("seeds/TOOLS.md");
 
+/// Pointer injected into the every-turn system prompt in place of the full TOOLS.md.
+/// TOOLS.md is guidance only (it does not control tool availability) and is the largest
+/// identity chunk (~5K tokens), so the per-turn prompt carries this stub and the agent
+/// pulls the full routing map on demand via `memory_read TOOLS.md`. See
+/// `docs/context-loading-scope.md` (IronClaw self-audit qualm #3).
+const TOOL_NOTES_POINTER: &str = "## Tool Notes\n\nEnvironment-specific tool-routing notes exist in `TOOLS.md`. Tools are already narrowed to a relevant subset each turn — call `find_tools` for anything not currently visible, and `memory_read TOOLS.md` for the full routing map when choosing among tool suites.";
+
 /// Frontend customization guide seeded into `.system/gateway/README.md`.
 const FRONTEND_SEED: &str = include_str!("seeds/FRONTEND.md");
 
@@ -1816,13 +1823,17 @@ impl Workspace {
             }
         }
 
-        // Tool notes: environment-specific guidance the agent or user has written.
-        // TOOLS.md does not control tool availability; it is guidance only.
-        // Uses read_primary() — tool config is per-user, not inherited.
+        // Tool notes: environment-specific routing guidance the agent or user has written.
+        // TOOLS.md does not control tool availability; it is guidance only, and it is the
+        // single largest identity chunk (~5K tokens on this box). To keep it off the
+        // every-turn prompt we inject a short pointer instead of the full doc — the agent
+        // reads the full routing map on demand via `memory_read TOOLS.md` when it actually
+        // needs to choose among tool suites. Nothing is lost; only what rides every turn
+        // changes. Uses read_primary() — tool config is per-user, not inherited.
         if let Ok(doc) = self.read_primary(paths::TOOLS).await
             && !doc.content.is_empty()
         {
-            parts.push(format!("## Tool Notes\n\n{}", doc.content));
+            parts.push(TOOL_NOTES_POINTER.to_string());
         }
 
         // Load MEMORY.md only in direct/main sessions (never group chats)
@@ -2960,6 +2971,32 @@ mod seed_tests {
         let (ws, _dir) = create_test_workspace().await;
         let sp = ws.system_prompt().await.expect("system_prompt");
         assert!(!sp.contains("Recent conversations"));
+    }
+
+    /// Qualm #3: TOOLS.md rides the every-turn prompt as a short on-demand pointer,
+    /// not its full body — the agent pulls the full routing map via `memory_read`.
+    /// Drives the public `system_prompt()` caller, not the pointer const in isolation.
+    #[tokio::test]
+    async fn system_prompt_injects_tools_pointer_not_full_body() {
+        let (ws, _dir) = create_test_workspace().await;
+        ws.write(
+            paths::TOOLS,
+            "## My Suites\n\nZZZ_FULL_TOOLS_BODY_ZZZ: brave_web_search, trek_list_trips\n",
+        )
+        .await
+        .expect("write TOOLS.md");
+        let sp = ws.system_prompt().await.expect("system_prompt");
+        // The section header is still present...
+        assert!(sp.contains("## Tool Notes"), "tool-notes section missing");
+        // ...but as the on-demand pointer, not the full body.
+        assert!(
+            sp.contains("for the full routing map"),
+            "tools pointer text missing"
+        );
+        assert!(
+            !sp.contains("ZZZ_FULL_TOOLS_BODY_ZZZ"),
+            "full TOOLS.md body must not ride the every-turn prompt"
+        );
     }
 }
 
