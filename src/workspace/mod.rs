@@ -1816,6 +1816,12 @@ impl Workspace {
         ];
 
         for (path, header) in identity_files {
+            // USER.md is personal context — exclude it from group chats, matching
+            // MEMORY.md / recent.md / KG facts below. It was previously injected
+            // unconditionally, leaking user profile context into group threads.
+            if path == paths::USER && is_group_chat {
+                continue;
+            }
             if let Ok(doc) = self.read_primary(path).await
                 && !doc.content.is_empty()
             {
@@ -2996,6 +3002,32 @@ mod seed_tests {
         assert!(
             !sp.contains("ZZZ_FULL_TOOLS_BODY_ZZZ"),
             "full TOOLS.md body must not ride the every-turn prompt"
+        );
+    }
+
+    /// Freebie (qualm #3 corollary): USER.md is personal context and must be
+    /// excluded from group chats like MEMORY.md/recent.md — previously it leaked in.
+    #[tokio::test]
+    async fn system_prompt_excludes_user_context_in_group_chat() {
+        let (ws, _dir) = create_test_workspace().await;
+        ws.write(paths::USER, "ZZZ_USER_PROFILE_MARKER_ZZZ\n")
+            .await
+            .expect("write USER.md");
+        let direct = ws
+            .system_prompt_for_context(false)
+            .await
+            .expect("direct prompt");
+        assert!(
+            direct.contains("ZZZ_USER_PROFILE_MARKER_ZZZ"),
+            "USER.md should be present in a direct session"
+        );
+        let group = ws
+            .system_prompt_for_context(true)
+            .await
+            .expect("group prompt");
+        assert!(
+            !group.contains("ZZZ_USER_PROFILE_MARKER_ZZZ"),
+            "USER.md must not leak into a group chat"
         );
     }
 }
