@@ -27,6 +27,19 @@ ignore = [
     # so the TRUNCATE bypass is not reachable from our guest surface. Remove once
     # wasmtime is upgraded to a patched release.
     "RUSTSEC-2026-0149",
+    # RUSTSEC-2026-0188 (wasmtime-wasi): WASI hard links/renames bypass FilePerms
+    # for the destination — same class as 0149, unreachable for the same reason
+    # (our sandbox grants guests no host-backed WASI filesystem capabilities;
+    # they use explicit host functions). Fix requires wasmtime 45.0.3+/46.0.1+ —
+    # a major bump from the pinned 44.0.3. Tracked WITH 0149 for that upgrade;
+    # two deferred wasmtime advisories now warrant a dedicated wasmtime-bump PR.
+    "RUSTSEC-2026-0188",
+    # RUSTSEC-2026-0187 (lopdf 0.34): stack-overflow DoS on deeply-nested PDF
+    # objects (~21 KB crafted file -> SIGABRT, uncatchable via catch_unwind).
+    # Fix is lopdf 0.42, but lopdf is pinned at ^0.34 transitively by
+    # pdf-extract 0.7.12, so it needs a pdf-extract upgrade. Reachable only where
+    # untrusted PDFs reach pdf-extract — PRIORITIZE the upgrade (real DoS surface).
+    "RUSTSEC-2026-0187",
 ]
 
 [licenses]
