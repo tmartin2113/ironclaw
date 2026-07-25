@@ -67,14 +67,28 @@ impl SessionSummary {
         } else {
             format!("  \n  _open:_ {}", self.open_threads.join("; "))
         };
+        // Hidden per-conversation marker on the header line: invisible when the
+        // markdown is rendered/injected, but lets build_recent dedup a
+        // re-summarized conversation (replace-in-place) instead of stacking
+        // near-duplicate blocks across sessions.
         format!(
-            "### {} — {}\n{}{}\n",
+            "### {} — {} <!--cid:{}-->\n{}{}\n",
             self.timestamp.format("%Y-%m-%d"),
             self.title,
+            self.conversation_id,
             self.gist,
             threads,
         )
     }
+}
+
+/// Extract the hidden `<!--cid:...-->` conversation marker from a recent.md
+/// entry block, if present. Entries without a marker (legacy or hand-edited)
+/// return `None` and are never deduped away.
+fn entry_cid(entry: &str) -> Option<String> {
+    let rest = entry.split_once("<!--cid:")?.1;
+    let cid = rest.split_once("-->")?.0;
+    Some(cid.trim().to_string())
 }
 
 const RECENT_HEADER: &str = "# Recent conversations\n\n";
@@ -135,6 +149,15 @@ pub fn build_recent(
 ) -> String {
     let mut entries = vec![new_entry.to_string()];
     entries.extend(split_entries(existing));
+    // Dedup by conversation id: keep the newest (first) block per conversation
+    // so a re-summarized conversation REPLACES its stale block instead of
+    // stacking near-duplicates across sessions. Entries without a cid marker
+    // are always kept. Runs before the caps so duplicates don't consume slots.
+    let mut seen = std::collections::HashSet::new();
+    entries.retain(|e| match entry_cid(e) {
+        Some(cid) => seen.insert(cid),
+        None => true,
+    });
     // Count cap (newest-first order preserved).
     entries.truncate(max_entries);
     // Size cap: drop from the end; prefer dropping wrapped (no open threads) entries.
@@ -457,6 +480,34 @@ mod tests {
         assert!(d.contains("Wired local STT/TTS"));
         assert!(d.contains("Test on the phone PWA")); // open threads kept
         assert!(!d.contains("Prefers all-local")); // user_notes NOT in the terse digest
+    }
+
+    #[test]
+    fn digest_entry_carries_hidden_cid_marker() {
+        let d = sample().digest_entry(); // sample()'s conversation_id is "abc123"
+        assert!(d.contains("<!--cid:abc123-->"), "cid marker present for dedup");
+        assert_eq!(entry_cid(&d).as_deref(), Some("abc123"));
+    }
+
+    #[test]
+    fn build_recent_dedups_same_conversation_keeping_newest() {
+        // Same conversation summarized twice (e.g. re-swept across midnight):
+        // the newer block must REPLACE the older, not stack alongside it.
+        let old = "### 2026-07-01 — Trip planning (early) <!--cid:conv-trip-->\ngist v1\n";
+        let acc = build_recent(old, "", 5, 6000);
+        let new = "### 2026-07-02 — Trip planning (updated) <!--cid:conv-trip-->\ngist v2\n";
+        let acc = build_recent(new, &acc, 5, 6000);
+        assert!(acc.contains("gist v2"), "newest block kept");
+        assert!(!acc.contains("gist v1"), "stale duplicate of same cid dropped");
+        assert_eq!(acc.matches("<!--cid:conv-trip-->").count(), 1, "exactly one block per conversation");
+        // a DIFFERENT conversation is not affected by the dedup
+        let other = "### 2026-07-03 — Other <!--cid:conv-other-->\ngist o\n";
+        let acc = build_recent(other, &acc, 5, 6000);
+        assert!(acc.contains("gist o") && acc.contains("gist v2"), "distinct conversations coexist");
+        // legacy entries without a cid marker are never deduped away
+        let legacy = "### 2026-06-01 — Legacy\nno marker here\n";
+        let acc = build_recent(legacy, &acc, 5, 6000);
+        assert!(acc.contains("Legacy"), "marker-less entry retained");
     }
 
     #[test]
