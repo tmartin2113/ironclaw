@@ -34,12 +34,6 @@ ignore = [
     # a major bump from the pinned 44.0.3. Tracked WITH 0149 for that upgrade;
     # two deferred wasmtime advisories now warrant a dedicated wasmtime-bump PR.
     "RUSTSEC-2026-0188",
-    # RUSTSEC-2026-0187 (lopdf 0.34): stack-overflow DoS on deeply-nested PDF
-    # objects (~21 KB crafted file -> SIGABRT, uncatchable via catch_unwind).
-    # Fix is lopdf 0.42, but lopdf is pinned at ^0.34 transitively by
-    # pdf-extract 0.7.12, so it needs a pdf-extract upgrade. Reachable only where
-    # untrusted PDFs reach pdf-extract — PRIORITIZE the upgrade (real DoS surface).
-    "RUSTSEC-2026-0187",
 ]
 
 [licenses]
