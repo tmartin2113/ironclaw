@@ -485,7 +485,10 @@ mod tests {
     #[test]
     fn digest_entry_carries_hidden_cid_marker() {
         let d = sample().digest_entry(); // sample()'s conversation_id is "abc123"
-        assert!(d.contains("<!--cid:abc123-->"), "cid marker present for dedup");
+        assert!(
+            d.contains("<!--cid:abc123-->"),
+            "cid marker present for dedup"
+        );
         assert_eq!(entry_cid(&d).as_deref(), Some("abc123"));
     }
 
@@ -498,12 +501,22 @@ mod tests {
         let new = "### 2026-07-02 — Trip planning (updated) <!--cid:conv-trip-->\ngist v2\n";
         let acc = build_recent(new, &acc, 5, 6000);
         assert!(acc.contains("gist v2"), "newest block kept");
-        assert!(!acc.contains("gist v1"), "stale duplicate of same cid dropped");
-        assert_eq!(acc.matches("<!--cid:conv-trip-->").count(), 1, "exactly one block per conversation");
+        assert!(
+            !acc.contains("gist v1"),
+            "stale duplicate of same cid dropped"
+        );
+        assert_eq!(
+            acc.matches("<!--cid:conv-trip-->").count(),
+            1,
+            "exactly one block per conversation"
+        );
         // a DIFFERENT conversation is not affected by the dedup
         let other = "### 2026-07-03 — Other <!--cid:conv-other-->\ngist o\n";
         let acc = build_recent(other, &acc, 5, 6000);
-        assert!(acc.contains("gist o") && acc.contains("gist v2"), "distinct conversations coexist");
+        assert!(
+            acc.contains("gist o") && acc.contains("gist v2"),
+            "distinct conversations coexist"
+        );
         // legacy entries without a cid marker are never deduped away
         let legacy = "### 2026-06-01 — Legacy\nno marker here\n";
         let acc = build_recent(legacy, &acc, 5, 6000);
