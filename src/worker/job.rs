@@ -71,6 +71,15 @@ pub struct WorkerDeps {
     /// bootstrap path before `Config::with_runtime_overrides` runs),
     /// the legacy unfiltered tool list is used.
     pub runtime_policy: Option<ironclaw_host_api::runtime_policy::EffectiveRuntimePolicy>,
+    /// Per-job semantic tool retriever (#agent-efficiency 2026-07-25). When
+    /// present with `embeddings` and `retrieval.enabled`, background-job tool
+    /// definitions are narrowed to core+top-K (embedding the job description)
+    /// instead of shipping the full ~269-tool schema on every iteration — the
+    /// interactive dispatcher already does this; the worker/scheduler lanes
+    /// bypassed it. Fails safe to the full baseline when any piece is absent.
+    pub retriever: Option<Arc<crate::tools::retrieval::ToolRetriever>>,
+    pub embeddings: Option<Arc<dyn ironclaw_embeddings::EmbeddingProvider>>,
+    pub retrieval: crate::config::RetrievalConfig,
 }
 
 /// Worker that executes a single job.
@@ -350,13 +359,26 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
         let max_iterations = max_iterations.min(ironclaw_common::MAX_WORKER_ITERATIONS as usize);
 
         // Initial tool definitions for planning (will be refreshed in loop).
-        // Use the policy-filtered variant when a runtime policy is configured
-        // so background-job workers see the same model-facing tool surface
-        // the dispatcher does — closing the iteration-2 gap (#3243 HIGH).
-        reason_ctx.available_tools = match &self.deps.runtime_policy {
-            Some(policy) => self.tools().tool_definitions_visible_under(policy).await,
-            None => self.tools().tool_definitions().await,
-        };
+        // Narrow to core+top-K via the job description (retrieval), still
+        // policy-filtered — same model-facing tool surface the dispatcher sees,
+        // closing the iteration-2 gap (#3243 HIGH) AND the background-lane
+        // tool-schema bloat (#agent-efficiency 2026-07-25). Fails safe to the
+        // full baseline when retrieval is off or the description is missing.
+        let job_desc = self
+            .context_manager()
+            .get_context(self.job_id)
+            .await
+            .ok() // silent-ok: retrieval narrowing is best-effort; a missing description falls back to the full tool baseline
+            .map(|c| c.description);
+        reason_ctx.available_tools = crate::tools::retrieval::resolve_available_tools(
+            self.tools(),
+            self.deps.runtime_policy.as_ref(),
+            self.deps.retriever.as_deref(),
+            self.deps.embeddings.as_deref(),
+            self.deps.retrieval.enabled,
+            job_desc.as_deref(),
+        )
+        .await;
 
         // Generate plan if planning is enabled
         let plan = if self.use_planning() {
@@ -1463,15 +1485,24 @@ impl<'a> LoopDelegate for JobDelegate<'a> {
             // Refresh tool definitions so newly built tools become visible.
             // Use the policy-filtered variant when configured — same
             // iteration-2 gap fix as dispatcher.rs:465 (#3243 HIGH).
-            let tool_defs = match &self.worker.deps.runtime_policy {
-                Some(policy) => {
-                    self.worker
-                        .tools()
-                        .tool_definitions_visible_under(policy)
-                        .await
-                }
-                None => self.worker.tools().tool_definitions().await,
-            };
+            // Narrow to core+top-K via the job description (same seam as the
+            // initial build); fail-safe to the full baseline if it can't embed.
+            let job_desc = self
+                .worker
+                .context_manager()
+                .get_context(self.worker.job_id)
+                .await
+                .ok() // silent-ok: retrieval narrowing is best-effort; a missing description falls back to the full tool baseline
+                .map(|c| c.description);
+            let tool_defs = crate::tools::retrieval::resolve_available_tools(
+                self.worker.tools(),
+                self.worker.deps.runtime_policy.as_ref(),
+                self.worker.deps.retriever.as_deref(),
+                self.worker.deps.embeddings.as_deref(),
+                self.worker.deps.retrieval.enabled,
+                job_desc.as_deref(),
+            )
+            .await;
 
             // Apply admin tool policy filtering (multi-tenant only).
             let (user_id, is_admin) = self.resolve_user_info().await;
@@ -1976,6 +2007,9 @@ mod tests {
             http_interceptor: None,
             multi_tenant: false,
             runtime_policy: None,
+            retriever: None,
+            embeddings: None,
+            retrieval: Default::default(),
         };
 
         Worker::new(job_id, deps)
@@ -2197,6 +2231,9 @@ mod tests {
             http_interceptor: None,
             multi_tenant: false,
             runtime_policy: None,
+            retriever: None,
+            embeddings: None,
+            retrieval: Default::default(),
         };
 
         Worker::new(job_id, deps)

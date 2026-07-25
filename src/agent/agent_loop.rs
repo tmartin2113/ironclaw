@@ -639,6 +639,11 @@ impl Agent {
         if let Some(ref interceptor) = deps.http_interceptor {
             scheduler.set_http_interceptor(Arc::clone(interceptor));
         }
+        scheduler.set_tool_retrieval(
+            deps.retriever.clone(),
+            deps.embeddings.clone(),
+            deps.retrieval.clone(),
+        );
         if let Some(ref policy) = deps.runtime_policy {
             // Propagate the resolved runtime policy so background-job
             // workers see the same model-facing tool surface as the

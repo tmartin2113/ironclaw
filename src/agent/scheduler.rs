@@ -187,6 +187,13 @@ pub struct Scheduler {
     /// model-facing tool list filter applies to background jobs too.
     /// `None` in tests / before `Config::with_runtime_overrides` runs.
     runtime_policy: Option<ironclaw_host_api::runtime_policy::EffectiveRuntimePolicy>,
+    /// Semantic tool retriever propagated to per-job workers so background-job
+    /// tool lists are narrowed (core+top-K) the same way the dispatcher does,
+    /// instead of shipping the full tool schema every iteration. `None`/default
+    /// = no narrowing (fail-safe to full capability).
+    retriever: Option<Arc<crate::tools::retrieval::ToolRetriever>>,
+    embeddings: Option<Arc<dyn ironclaw_embeddings::EmbeddingProvider>>,
+    retrieval: crate::config::RetrievalConfig,
     /// Caller used by `dispatch_mcp_job` to invoke MCP tools. `None` until
     /// wired (MCP background jobs disabled). Held as a trait object so it is
     /// injectable in tests (production wires `StoreMcpCaller`).
@@ -224,6 +231,9 @@ impl Scheduler {
             sse_tx: None,
             http_interceptor: None,
             runtime_policy: None,
+            retriever: None,
+            embeddings: None,
+            retrieval: crate::config::RetrievalConfig::default(),
             mcp_caller: None,
             inject_tx: None,
             container_job_manager: None,
@@ -271,6 +281,21 @@ impl Scheduler {
         policy: ironclaw_host_api::runtime_policy::EffectiveRuntimePolicy,
     ) {
         self.runtime_policy = Some(policy);
+    }
+
+    /// Wire the shared tool retriever so background-job workers narrow their
+    /// model-facing tool list (core+top-K on the job description) instead of
+    /// carrying the full tool schema every iteration. All three pieces must be
+    /// present for narrowing; otherwise the worker falls back to full tools.
+    pub fn set_tool_retrieval(
+        &mut self,
+        retriever: Option<Arc<crate::tools::retrieval::ToolRetriever>>,
+        embeddings: Option<Arc<dyn ironclaw_embeddings::EmbeddingProvider>>,
+        retrieval: crate::config::RetrievalConfig,
+    ) {
+        self.retriever = retriever;
+        self.embeddings = embeddings;
+        self.retrieval = retrieval;
     }
 
     /// Create, persist, and schedule a job in one shot.
@@ -555,6 +580,9 @@ impl Scheduler {
                         http_interceptor: self.http_interceptor.clone(),
                         multi_tenant: self.config.multi_tenant,
                         runtime_policy: self.runtime_policy.clone(),
+                        retriever: self.retriever.clone(),
+                        embeddings: self.embeddings.clone(),
+                        retrieval: self.retrieval.clone(),
                     };
                     let worker = Worker::new(job_id, deps);
 
