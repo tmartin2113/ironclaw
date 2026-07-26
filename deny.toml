@@ -19,21 +19,8 @@ ignore = [
     # rand unsoundness with custom logger calling rand::rng() during reseed — we don't use this pattern;
     # revisit/remove by 2026-06-30, or when transitive deps (tower, nanoid, phf_generator) release rand ≥0.9.3 compat
     "RUSTSEC-2026-0097",
-    # wasmtime: WASI path_open(TRUNCATE) bypasses FilePerms::WRITE host restriction
-    # (https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-2r75-cxrj-cmph).
-    # The IronClaw WASM sandbox does not grant guest modules WASI filesystem
-    # capabilities backed by host-controlled FilePerms — guests communicate via
-    # explicit host functions (see crates/ironclaw_engine and src/tools/wasm/host.rs),
-    # so the TRUNCATE bypass is not reachable from our guest surface. Remove once
-    # wasmtime is upgraded to a patched release.
-    "RUSTSEC-2026-0149",
-    # RUSTSEC-2026-0188 (wasmtime-wasi): WASI hard links/renames bypass FilePerms
-    # for the destination — same class as 0149, unreachable for the same reason
-    # (our sandbox grants guests no host-backed WASI filesystem capabilities;
-    # they use explicit host functions). Fix requires wasmtime 45.0.3+/46.0.1+ —
-    # a major bump from the pinned 44.0.3. Tracked WITH 0149 for that upgrade;
-    # two deferred wasmtime advisories now warrant a dedicated wasmtime-bump PR.
-    "RUSTSEC-2026-0188",
+    # (wasmtime RUSTSEC-2026-0149 + 0188 removed 2026-07-26: both WASI FilePerms
+    # bypasses are patched by the wasmtime 44.0.3 -> 45.0.3 bump on this branch.)
 ]
 
 [licenses]
