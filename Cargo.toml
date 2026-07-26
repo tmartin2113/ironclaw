@@ -182,12 +182,14 @@ open = "5"
 pgvector = { version = "0.4", features = ["postgres"], optional = true }
 
 # WASM sandbox for untrusted tool execution
-# Pinned to 44.0.3: minimum patch covering both advisories that affect the
-# sandbox — RUSTSEC-2026-0149 (path_open(TRUNCATE) bypassing FilePerms::WRITE
-# host restriction, fixed in 44.0.2) and RUSTSEC-2026-0182 (fixed in 44.0.3).
-# 43.x is end-of-life for these advisories.
-wasmtime = { version = "44.0.3", features = ["component-model"] }
-wasmtime-wasi = "44.0.3"  # WASI support for component model
+# Pinned to 45.0.3: covers all known wasmtime advisories affecting the sandbox —
+# RUSTSEC-2026-0149 (path_open(TRUNCATE) FilePerms::WRITE bypass) and
+# RUSTSEC-2026-0182 (fixed 44.0.3), plus RUSTSEC-2026-0188 (WASI hardlink/rename
+# FilePerms bypass) which has NO 44.x patch and needs 45.0.3+. Bumped from
+# 44.0.3 specifically to clear 0188; 45.0.0 embedder delta is small (Config
+# tunables only, no core Rust API removals). 43.x is end-of-life.
+wasmtime = { version = "45.0.3", features = ["component-model"] }
+wasmtime-wasi = "45.0.3"  # WASI support for component model
 wasmparser = "0.246.2"  # WASM binary parsing for validation
 
 # Cryptography for secrets management
