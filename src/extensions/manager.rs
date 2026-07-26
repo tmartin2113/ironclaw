@@ -9208,6 +9208,45 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn is_extension_active_matches_hyphenated_mcp_server_name() {
+        // Regression (caller-level per types.md): startup injects the client
+        // under the *normalized* name ("brave_search"); the active-check queries
+        // the *raw* registry name ("brave-search"). Before the McpClientKey fold
+        // this key-missed, so every hyphenated MCP server read INACTIVE even
+        // though its globally-registered tools were callable — which made
+        // per-turn tool narrowing skip them and the agent retry "activation".
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manager = make_test_manager_with_dirs(
+            None,
+            dir.path().join("tools"),
+            dir.path().join("channels"),
+            None,
+        );
+        let client = Arc::new(McpClient::new_with_transport(
+            "brave_search",
+            Arc::new(StaticMcpTransport::with_single_tool(
+                "brave_web_search",
+                "Search the web",
+            )),
+            None,
+            None,
+            "default",
+            None,
+        ));
+        // Startup injects under the normalized name.
+        manager
+            .inject_mcp_client("brave_search".to_string(), "owner", Arc::clone(&client))
+            .await;
+        // The active-check path passes the raw hyphenated registry name.
+        assert!(
+            manager
+                .is_extension_active("brave-search", ExtensionKind::McpServer, "owner")
+                .await,
+            "hyphenated registry name must report active for a normalized-key injected client"
+        );
+    }
+
     fn write_test_tool(
         dir: &std::path::Path,
         name: &str,

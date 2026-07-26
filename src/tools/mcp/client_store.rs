@@ -142,11 +142,24 @@ pub struct McpClientKey {
     pub server_name: String,
 }
 
+/// Canonical MCP server-name fold (hyphens -> underscores), matching the fold in
+/// mcp/factory.rs and mcp/client.rs. Applied at EVERY `McpClientStore` key
+/// construction AND every raw `server_name` comparison below, so a caller may
+/// pass either the raw registry name (`brave-search`) or the normalized client
+/// name (`brave_search`) and always resolve to the same entry. Idempotent.
+fn normalize_server_name(server_name: &str) -> String {
+    server_name.replace('-', "_")
+}
+
 impl McpClientKey {
     pub fn new(user_id: &str, server_name: &str) -> Self {
         Self {
             user_id: user_id.to_string(),
-            server_name: server_name.to_string(),
+            // Fold hyphens so insert (normalized client name) and the active-
+            // check (raw registry name, via is_extension_active -> contains) key
+            // identically. Without this every hyphenated MCP server read INACTIVE
+            // despite its globally-registered tools being callable.
+            server_name: normalize_server_name(server_name),
         }
     }
 }
@@ -213,8 +226,9 @@ impl McpClientStore {
     /// extension-manager-level per-server lifecycle lock is what
     /// serialises activate and remove end-to-end.
     pub async fn remove_and_check_empty(&self, user_id: &str, server_name: &str) -> bool {
+        let server_name = normalize_server_name(server_name);
         let mut clients = self.clients.write().await;
-        clients.remove(&McpClientKey::new(user_id, server_name));
+        clients.remove(&McpClientKey::new(user_id, &server_name));
         !clients.keys().any(|key| key.server_name == server_name)
     }
 
@@ -241,6 +255,7 @@ impl McpClientStore {
     /// unregistered — they must survive as long as some user is still
     /// holding the server active.
     pub async fn any_active_for_server(&self, server_name: &str) -> bool {
+        let server_name = normalize_server_name(server_name);
         self.clients
             .read()
             .await
@@ -269,6 +284,7 @@ impl McpClientStore {
         server_name: &str,
         incoming: &str,
     ) -> Option<String> {
+        let server_name = normalize_server_name(server_name);
         let clients = self.clients.read().await;
         for (key, entry) in clients.iter() {
             if key.server_name == server_name && key.user_id != user_id && entry.surface != incoming
@@ -415,6 +431,32 @@ mod tests {
             &store.get("user-b", "notion").await.expect("b"),
             &client_b
         ));
+    }
+
+    #[tokio::test]
+    async fn contains_and_get_match_across_hyphen_underscore_forms() {
+        // Regression: startup injects the *normalized* client name
+        // ("brave_search"); the active-check (is_extension_active -> contains)
+        // often queries the *raw* registry name ("brave-search"). Before the
+        // McpClientKey fold, that key-missed, so every hyphenated MCP server
+        // read as INACTIVE despite its globally-registered tools being callable.
+        let store = McpClientStore::new();
+        let client = Arc::new(McpClient::new_with_name("brave_search", "http://x.invalid"));
+        store
+            .insert("owner", "brave_search", client, "sig".into())
+            .await;
+        assert!(
+            store.contains("owner", "brave-search").await,
+            "raw hyphenated name must resolve to the normalized-key entry"
+        );
+        assert!(
+            store.contains("owner", "brave_search").await,
+            "normalized name must also match"
+        );
+        assert!(
+            store.get("owner", "brave-search").await.is_some(),
+            "get() must resolve across hyphen/underscore forms too"
+        );
     }
 
     #[tokio::test]
