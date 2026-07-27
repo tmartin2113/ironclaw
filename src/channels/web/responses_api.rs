@@ -2744,6 +2744,81 @@ mod tests {
         );
     }
 
+    /// An agent-executed tool (ToolStarted → ToolCompleted, not a
+    /// caller-supplied ExternalToolCall) must carry its param-summary into the
+    /// streamed function_call `arguments`, so Responses-API observers can see
+    /// which file/URL the agent touched. Regression for the empty-`arguments`
+    /// gap that blocked the Visibility file-edit feed.
+    #[tokio::test]
+    async fn streaming_worker_agent_tool_fills_arguments_from_params_summary() {
+        use axum::response::Sse;
+        use axum::response::sse::KeepAlive;
+        use http_body_util::BodyExt;
+        use tokio_stream::wrappers::ReceiverStream;
+
+        let thread_id = "thread-agent-tool".to_string();
+        let (input_tx, input_rx) = tokio::sync::mpsc::channel::<AppEvent>(8);
+        let input_stream = ReceiverStream::new(input_rx);
+        let (out_tx, out_rx) = tokio::sync::mpsc::channel::<axum::response::sse::Event>(16);
+
+        let worker = tokio::spawn(streaming_worker(
+            out_tx,
+            input_stream,
+            "resp_agent_tool".to_string(),
+            "test-model".to_string(),
+            thread_id.clone(),
+        ));
+
+        input_tx
+            .send(AppEvent::ToolStarted {
+                name: "read_file".to_string(),
+                detail: Some("/etc/hostname".to_string()),
+                call_id: Some("call_read_1".to_string()),
+                thread_id: Some(thread_id.clone()),
+            })
+            .await
+            .unwrap();
+        input_tx
+            .send(AppEvent::ToolCompleted {
+                name: "read_file".to_string(),
+                success: true,
+                error: None,
+                parameters: Some("/etc/hostname".to_string()),
+                call_id: Some("call_read_1".to_string()),
+                duration_ms: Some(5),
+                thread_id: Some(thread_id.clone()),
+            })
+            .await
+            .unwrap();
+        drop(input_tx);
+
+        let out_stream = ReceiverStream::new(out_rx);
+        let response = Sse::new(out_stream.map(Ok::<_, Infallible>))
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(60)).text(""))
+            .into_response();
+        let bytes = tokio::time::timeout(Duration::from_secs(5), response.into_body().collect())
+            .await
+            .expect("body collected within timeout")
+            .expect("body bytes")
+            .to_bytes();
+        let text = std::str::from_utf8(&bytes).expect("utf8");
+        worker.await.expect("worker panicked");
+
+        // The function_call's output_item.done frame must carry the path in
+        // `arguments` (filled from ToolCompleted.parameters).
+        let done_fn_frame = text
+            .split("\n\n")
+            .find(|f| {
+                f.contains("event: response.output_item.done")
+                    && f.contains("\"type\":\"function_call\"")
+            })
+            .unwrap_or_else(|| panic!("no function_call output_item.done frame in:\n{text}"));
+        assert!(
+            done_fn_frame.contains("\"arguments\":\"/etc/hostname\""),
+            "function_call arguments not filled from params_summary: {done_fn_frame}"
+        );
+    }
+
     /// Regression: if `StreamChunk`s create a Message item via
     /// `output_item.added` and the terminal `Response` event resolves
     /// to empty text (chunks were all empty, or the content vacuums
