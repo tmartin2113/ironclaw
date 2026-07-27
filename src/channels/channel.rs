@@ -748,7 +748,13 @@ impl StatusUpdate {
             let safe = crate::tools::redact_params(params, sensitive);
             Some(serde_json::to_string_pretty(&safe).unwrap_or_else(|_| safe.to_string()))
         } else {
-            None
+            // On success, include only the safe lightweight summary (path / URL /
+            // query — never file contents or secrets), matching the engine's
+            // params_summary path. This lets Responses-API function_call
+            // `arguments` and other observers see what the tool touched
+            // (e.g. Paperclip's Visibility file-edit feed) without exposing the
+            // full parameter payload the way the failure branch does.
+            ironclaw_engine::types::event::summarize_params(&name, params)
         };
         Self::ToolCompleted {
             name,
@@ -1063,13 +1069,16 @@ mod tests {
     }
 
     #[test]
-    fn tool_completed_no_params_on_success() {
-        let params = serde_json::json!({"name": "key", "value": "secret"});
+    fn tool_completed_success_includes_safe_summary_not_secrets() {
+        // On success, parameters now carry the safe param SUMMARY (path / url /
+        // query — same as the engine's params_summary), so Responses-API
+        // observers (e.g. Paperclip's Visibility feed) can see what a tool
+        // touched. It must never carry file contents or secret values.
+        let params = serde_json::json!({"path": "/etc/hostname", "content": "SECRET_BODY"});
         let ok: Result<String, crate::error::Error> = Ok("done".into());
 
         let status =
-            StatusUpdate::tool_completed("secret_save".into(), None, &ok, &params, None, None);
-
+            StatusUpdate::tool_completed("write_file".into(), None, &ok, &params, None, None);
         if let StatusUpdate::ToolCompleted {
             success,
             error,
@@ -1079,11 +1088,34 @@ mod tests {
         {
             assert!(success);
             assert!(error.is_none());
-            // Parameters are only included on failure; verbose clients see full
-            // output via the ToolResultFull event instead.
+            assert_eq!(
+                parameters.as_deref(),
+                Some("/etc/hostname"),
+                "success should summarize a file tool to its path"
+            );
             assert!(
-                parameters.is_none(),
-                "params should not be included on success"
+                !parameters.as_deref().unwrap_or("").contains("SECRET_BODY"),
+                "file content must never leak into the success summary"
+            );
+        } else {
+            panic!("expected ToolCompleted variant");
+        }
+
+        // A tool whose only values sit under sensitive keys yields no summary,
+        // so nothing leaks on success.
+        let secret_params = serde_json::json!({"api_key": "sk-secret-value"});
+        let secret_status = StatusUpdate::tool_completed(
+            "unknown_tool".into(),
+            None,
+            &ok,
+            &secret_params,
+            None,
+            None,
+        );
+        if let StatusUpdate::ToolCompleted { parameters, .. } = &secret_status {
+            assert!(
+                !parameters.as_deref().unwrap_or("").contains("sk-secret"),
+                "sensitive value must not leak into the success summary"
             );
         } else {
             panic!("expected ToolCompleted variant");
