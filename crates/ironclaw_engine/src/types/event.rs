@@ -39,6 +39,16 @@ pub fn summarize_params(action_name: &str, params: &serde_json::Value) -> Option
             .get("path")
             .and_then(|v| v.as_str())
             .map(|p| p.to_string()),
+        // File tools: surface just the path — safe (a path is not a secret,
+        // same category as memory_read / the http URL). Besides improving the
+        // debug-panel display, this feeds the function_call `arguments` in the
+        // Responses projection, so downstream observers (e.g. Paperclip's
+        // Visibility page) can see which file an agent touched without ever
+        // exposing file contents.
+        "read_file" | "write_file" | "list_dir" | "apply_patch" => params
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(|p| p.to_string()),
         "shell" => params
             .get("command")
             .and_then(|v| v.as_str())
@@ -417,6 +427,32 @@ mod tests {
             !summary.as_deref().unwrap_or("").contains("sk-very-secret"),
             "sensitive value leaked into params_summary"
         );
+    }
+
+    #[test]
+    fn summarize_params_file_tools_surface_path_not_content() {
+        // File tools summarize to their `path` so downstream observers (the
+        // debug panel, the Responses `arguments` field consumed by Paperclip's
+        // Visibility page) can see which file was touched — but never the
+        // file contents.
+        for tool in ["read_file", "write_file", "list_dir", "apply_patch"] {
+            let params = serde_json::json!({
+                "path": "/project/src/main.rs",
+                "content": "SECRET_FILE_BODY_should_never_appear",
+                "old_string": "SECRET_OLD",
+                "new_string": "SECRET_NEW",
+            });
+            let summary = summarize_params(tool, &params);
+            assert_eq!(
+                summary.as_deref(),
+                Some("/project/src/main.rs"),
+                "{tool} should summarize to its path",
+            );
+            assert!(
+                !summary.as_deref().unwrap_or("").contains("SECRET"),
+                "{tool} leaked file content/args into params_summary",
+            );
+        }
     }
 
     #[test]
