@@ -187,8 +187,15 @@ pub async fn resolve_doer_session(
         return Ok(None);
     }
 
-    // Both fields are MANDATORY. A present-but-incomplete marker is a refusal,
-    // never a downgrade to host.
+    // Containment keys on the project_id/agent_id PAIR. If NEITHER key is
+    // present, this paperclip marker is not a containment request — it may carry
+    // only `reasoning` for the thinking toggle — so run un-contained (assistant
+    // path). But a PARTIAL pair (one present, the other missing) is a malformed
+    // doer marker → refuse fail-closed, never silently downgrade to host. Both
+    // present-and-valid → contained.
+    if marker.get("project_id").is_none() && marker.get("agent_id").is_none() {
+        return Ok(None);
+    }
     let raw_project = marker
         .get("project_id")
         .and_then(|v| v.as_str())
