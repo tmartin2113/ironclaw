@@ -26,6 +26,16 @@ pub const DEFAULT_IMAGE: &str = "ironclaw/sandbox:dev";
 #[allow(dead_code)]
 const STOP_TIMEOUT_SECS: i64 = 10;
 
+/// Memory cap for a doer container (2 GiB). `memory_swap` is set equal to this
+/// so the container cannot spill into swap (swap-OOM balloon protection).
+const DOER_MEMORY_LIMIT_BYTES: i64 = 2 * 1024 * 1024 * 1024;
+
+/// Process cap for a doer container (fork-bomb containment).
+const DOER_PIDS_LIMIT: i64 = 512;
+
+/// CPU cap for a doer container, in nano-CPUs (2 cores).
+const DOER_NANO_CPUS: i64 = 2_000_000_000;
+
 /// Resolve the configured sandbox image, falling back to the default.
 pub fn sandbox_image() -> String {
     std::env::var("IRONCLAW_SANDBOX_IMAGE").unwrap_or_else(|_| DEFAULT_IMAGE.to_string())
@@ -105,13 +115,37 @@ async fn create_container(
         ..Default::default()
     }];
 
+    // Route B containment hardening. This container runs Paperclip doer work
+    // with NO trust: egress denied, root filesystem read-only, capabilities
+    // dropped, and resources capped against fork-bombs / memory balloons.
+    //
+    // DO NOT copy the routable-bridge config from `orchestrator/job_manager.rs`
+    // here — that path attaches a bridge network + `host.docker.internal` +
+    // DNS, which would RESTORE egress and defeat the whole point. The only
+    // writable surface is the single `/project` bind (deliverables) and a
+    // small tmpfs at `/tmp`.
+    let mut tmpfs = HashMap::new();
+    tmpfs.insert("/tmp".to_string(), "rw,size=256m".to_string());
+
     let host_config = HostConfig {
         mounts: Some(mounts),
-        // Default Docker bridge networking so the container can reach the
-        // internet for `git clone`, `cargo build`, `pip install`, etc.
-        // Outbound network restriction (domain allowlist via the existing
-        // proxy in `src/sandbox/proxy/`) is a follow-up; until then the
-        // container has the same outbound access as the host.
+        // Egress denied at the network layer: no NIC other than loopback.
+        network_mode: Some("none".to_string()),
+        // Immutable root fs; only the /project bind and /tmp tmpfs are writable.
+        readonly_rootfs: Some(true),
+        tmpfs: Some(tmpfs),
+        // Drop every Linux capability — the doer needs none.
+        cap_drop: Some(vec!["ALL".to_string()]),
+        // Block privilege escalation (setuid binaries can't gain caps).
+        security_opt: Some(vec!["no-new-privileges:true".to_string()]),
+        // Memory cap with memory_swap == memory so the container cannot grow
+        // into swap (swap-OOM balloon protection).
+        memory: Some(DOER_MEMORY_LIMIT_BYTES),
+        memory_swap: Some(DOER_MEMORY_LIMIT_BYTES),
+        // Fork-bomb containment.
+        pids_limit: Some(DOER_PIDS_LIMIT),
+        // CPU cap (nano-CPUs: 2_000_000_000 == 2 cores).
+        nano_cpus: Some(DOER_NANO_CPUS),
         ..Default::default()
     };
 

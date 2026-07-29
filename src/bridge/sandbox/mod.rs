@@ -29,6 +29,7 @@
 
 mod containerized_backend;
 mod containerized_factory;
+mod doer;
 mod docker_transport;
 mod filesystem_factory;
 mod intercept;
@@ -54,6 +55,9 @@ fn is_truthy(value: Option<&str>) -> bool {
 }
 
 pub(crate) use containerized_factory::ContainerizedMountFactory;
+pub(crate) use doer::{
+    SandboxSession, dispatch_doer_tool, is_doer_allowed_tool, resolve_doer_session,
+};
 pub(crate) use filesystem_factory::{FilesystemMountFactory, ProjectPathResolver};
 pub(crate) use intercept::{InterceptOutcome, maybe_intercept};
 pub(crate) use manager::ProjectSandboxManager;

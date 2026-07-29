@@ -715,7 +715,20 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
             "Tool call started"
         );
 
-        // Execute with per-tool timeout and timing
+        // Execute with per-tool timeout and timing.
+        //
+        // This background-job path calls `tool.execute` directly, bypassing
+        // `execute_tool_with_safety` (and therefore the Route B doer-sandbox
+        // choke point). That is only safe because a contained doer turn never
+        // routes here — the doer/chat path runs through the dispatcher's
+        // `execute_chat_tool[_standalone]` → `execute_tool_with_safety`. Assert
+        // the invariant so any future wiring that leaks a sandbox session into
+        // the job worker fails loudly in debug/test rather than silently
+        // executing a doer tool on the host.
+        debug_assert!(
+            job_ctx.sandbox_session.is_none(),
+            "doer sandbox session must never reach the worker::job direct-execute path"
+        );
         let tool_timeout = tool.execution_timeout();
         let start = std::time::Instant::now();
         let result = tokio::time::timeout(tool_timeout, async {

@@ -138,6 +138,8 @@ impl JobStore for LibSqlBackend {
                     // DB restore. Tools that were allowed before restart will be blocked
                     // until the scheduler re-sets the context on the next dispatch.
                     approval_context: None,
+                    // Never restored from DB: a doer sandbox binding is per-live-turn.
+                    sandbox_session: None,
                 }))
             }
             None => Ok(None),

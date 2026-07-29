@@ -158,6 +158,29 @@ impl SandboxModeConfig {
     }
 }
 
+/// Kill-switch for the contained doer workspace (Route B).
+///
+/// Reads `DOER_SANDBOX_ENABLED`. **Default ON** (fail-closed containment): a
+/// Paperclip doer run carrying the positive marker is confined to a
+/// per-project rootless-podman container. When set to a falsy value
+/// (`0`/`false`/`no`/`off`/empty) the feature is disabled and marked doer runs
+/// behave exactly as before this change — no sandbox session is attached and
+/// tools run on the host assistant path.
+///
+/// Note this is deliberately a raw env read (like
+/// `bridge::sandbox::engine_v2_sandbox_enabled`) rather than a DB-backed
+/// setting: the containment switch must not be reconfigurable by a tenant
+/// through the settings store.
+pub fn doer_sandbox_enabled() -> bool {
+    match std::env::var("DOER_SANDBOX_ENABLED") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off" | ""
+        ),
+        Err(_) => true,
+    }
+}
+
 /// Claude Code sandbox configuration.
 #[derive(Debug, Clone)]
 pub struct ClaudeCodeConfig {

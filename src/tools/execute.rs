@@ -30,6 +30,25 @@ pub async fn execute_tool_with_safety(
         }
         .into());
     }
+
+    // Route B — contained doer workspace. This is the single shared choke
+    // point every chat/doer tool call flows through (serial via
+    // `execute_chat_tool`, parallel via `execute_chat_tool_standalone`). When
+    // the turn carries a sandbox session, EVERY tool routes into the
+    // per-project container and is re-checked against the strict fs/shell
+    // allowlist. Fail-closed: non-allowlisted tools and paths that don't
+    // resolve under `/project` are REFUSED with a `ToolError::Sandbox` — there
+    // is NO host fallthrough on this path (we never call `maybe_intercept`
+    // raw, whose `FellThrough` would run on the host).
+    //
+    // NOTE: `worker/job.rs` calls `tool.execute` directly, bypassing this
+    // function. The doer/chat path must never route there; `JobContext`
+    // constructed by the job worker always leaves `sandbox_session = None`
+    // (there is a matching debug-assert at that call site).
+    if let Some(session) = job_ctx.sandbox_session.as_ref() {
+        return crate::bridge::sandbox::dispatch_doer_tool(session, tool_name, &params).await;
+    }
+
     let tool = tools
         .get(tool_name)
         .await

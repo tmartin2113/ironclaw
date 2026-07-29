@@ -297,6 +297,19 @@ impl Agent {
         let mut job_ctx = chat_job_context(message, thread_id, user_tz);
         job_ctx.http_interceptor = self.deps.http_interceptor.clone();
 
+        // Route B — contained doer workspace. Read the positive Paperclip
+        // marker directly off `message.metadata` (NOT `job_ctx.metadata`, which
+        // nests the inbound metadata under `notify_metadata`). When present and
+        // valid, bind a per-project sandbox session so every fs/shell tool this
+        // turn routes into the contained container and the model surface is
+        // stripped to just those tools (see `before_llm_call`). Fail-closed: a
+        // present-but-invalid marker, or an unreachable image/socket, returns
+        // an error here and REFUSES the turn — it never downgrades to host
+        // execution. No marker at all leaves `sandbox_session = None` (normal
+        // assistant path, unchanged).
+        job_ctx.sandbox_session =
+            crate::bridge::sandbox::resolve_doer_session(message, &message.user_id).await?;
+
         // Build system prompts once for this turn. Two variants: with tools
         // (normal iterations) and without (force_text final iteration).
         //
@@ -653,6 +666,24 @@ impl<'a> LoopDelegate for ChatDelegate<'a> {
                 sess.auto_approve_tool(name);
             }
         }
+        // Route B — contained doer workspace. When this turn is bound to a
+        // sandbox session, strip EVERY tool except the contained fs/shell
+        // surface so the model cannot even attempt a host-effect / exfil tool
+        // (http, web_fetch, secrets, message, create_job, skill_install,
+        // memory_write, routine, …). Applied here in `before_llm_call`, which
+        // runs before every LLM call on EVERY iteration (serial and parallel
+        // exec both re-enter the loop) — closing the #3243 iteration-2 gap.
+        // Execution-time enforcement in `execute_tool_with_safety` is the
+        // defense-in-depth backstop.
+        let tool_defs = if self.job_ctx.sandbox_session.is_some() {
+            tool_defs
+                .into_iter()
+                .filter(|def| crate::bridge::sandbox::is_doer_allowed_tool(&def.name))
+                .collect()
+        } else {
+            tool_defs
+        };
+
         // Update context for this iteration
         reason_ctx.available_tools = tool_defs;
         // Preserve force_text if already set (e.g. by truncation escalation).

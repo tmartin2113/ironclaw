@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bollard::Docker;
 use ironclaw_engine::{MountError, ProjectId};
@@ -26,6 +27,10 @@ use super::transport::SandboxTransport;
 pub struct ProjectSandboxManager {
     docker: Docker,
     transports: Mutex<HashMap<ProjectId, Arc<DockerTransport>>>,
+    /// Last time each project's transport was handed out. Drives the idle
+    /// reaper ([`Self::reap_idle`]) so a doer container does not persist past
+    /// the burst of turns that needed it (anti-persistence).
+    last_used: Mutex<HashMap<ProjectId, Instant>>,
 }
 
 impl std::fmt::Debug for ProjectSandboxManager {
@@ -39,6 +44,7 @@ impl ProjectSandboxManager {
         Self {
             docker,
             transports: Mutex::new(HashMap::new()),
+            last_used: Mutex::new(HashMap::new()),
         }
     }
 
@@ -60,6 +66,7 @@ impl ProjectSandboxManager {
 
         // Fast path: return cached transport.
         if let Some(existing) = guard.get(&project_id) {
+            self.last_used.lock().await.insert(project_id, Instant::now());
             return Ok(existing.clone() as Arc<dyn SandboxTransport>);
         }
 
@@ -75,7 +82,34 @@ impl ProjectSandboxManager {
         );
         let transport = Arc::new(DockerTransport::new(self.docker.clone(), container_id));
         guard.insert(project_id, transport.clone());
+        self.last_used.lock().await.insert(project_id, Instant::now());
         Ok(transport as Arc<dyn SandboxTransport>)
+    }
+
+    /// Stop containers whose transport has not been handed out within
+    /// `idle_after`. Anti-persistence: doer containers should not outlive the
+    /// burst of turns that needed them. Returns the number of projects stopped.
+    ///
+    /// Lock discipline: collect the idle set under the `last_used` lock, drop
+    /// it, then stop each project via [`Self::shutdown_project`] (which takes
+    /// the `transports` lock) so the two locks are never held simultaneously.
+    pub async fn reap_idle(&self, idle_after: Duration) -> usize {
+        let now = Instant::now();
+        let idle: Vec<ProjectId> = {
+            let last_used = self.last_used.lock().await;
+            last_used
+                .iter()
+                .filter(|(_, ts)| now.duration_since(**ts) >= idle_after)
+                .map(|(pid, _)| *pid)
+                .collect()
+        };
+        let mut reaped = 0;
+        for pid in idle {
+            self.shutdown_project(pid).await;
+            self.last_used.lock().await.remove(&pid);
+            reaped += 1;
+        }
+        reaped
     }
 
     /// Stop and forget the cached transport for `project_id`. The container

@@ -43,6 +43,27 @@ pub fn default_project_workspace_path(user_id: &str, project_id: uuid::Uuid) -> 
         .join(project_id.to_string())
 }
 
+/// Host workspace path for a doer project addressed by a human **slug**
+/// (rather than a Uuid). Namespaced by `user_id` exactly like
+/// [`default_project_workspace_path`]. Both components are run through
+/// [`sanitize_path_component`] so a hostile value can never escape the
+/// projects directory; the doer caller additionally validates the slug
+/// against `^[A-Za-z0-9_-]{1,64}$` before reaching here.
+pub fn project_workspace_path_for_slug(user_id: &str, slug: &str) -> PathBuf {
+    ironclaw_base_dir()
+        .join(PROJECTS_SUBDIR)
+        .join(sanitize_path_component(user_id))
+        .join(sanitize_path_component(slug))
+}
+
+/// Create `path` (and any missing ancestors) with mode 0700, reusing the same
+/// permission-tightening logic as [`ensure_project_workspace_dir`].
+/// Idempotent. Used by the doer sandbox to prepare a project root that was
+/// addressed by slug rather than by a [`Project`] record.
+pub fn ensure_dir_at(path: &Path) -> io::Result<()> {
+    ensure_dir(path)
+}
+
 /// Sanitize a string for use as a single path component.
 ///
 /// Rejects `..`, `/`, and `\` so a malicious `user_id` like `../../etc`

@@ -70,7 +70,7 @@ pub use self::routines::RoutineConfig;
 pub use self::runtime::{RuntimeConfig, RuntimeConfigOverrides};
 pub use self::safety::SafetyConfig;
 use self::safety::resolve_safety_config;
-pub use self::sandbox::{AcpModeConfig, ClaudeCodeConfig, SandboxModeConfig};
+pub use self::sandbox::{AcpModeConfig, ClaudeCodeConfig, SandboxModeConfig, doer_sandbox_enabled};
 pub use self::search::WorkspaceSearchConfig;
 pub use self::secrets::SecretsConfig;
 pub use self::skills::SkillsConfig;

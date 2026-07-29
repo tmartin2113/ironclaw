@@ -207,6 +207,19 @@ pub struct JobContext {
     /// if they're allowed to run in autonomous/non-interactive contexts.
     #[serde(skip)]
     pub approval_context: Option<ApprovalContext>,
+    /// Contained-doer sandbox binding (Route B).
+    ///
+    /// `Some` only for Paperclip *doer* runs carrying the positive marker
+    /// `metadata["context"]["paperclip"].{project_id, agent_id}`. When set,
+    /// every filesystem/shell tool this turn routes into a per-project
+    /// rootless-podman container (`/project/`), the model surface is stripped
+    /// to just those tools, and no host-effect tool can execute. `None` is the
+    /// normal assistant path (unchanged behavior).
+    ///
+    /// `Arc` so the parallel tool-exec path — which clones `JobContext` per
+    /// spawned task — shares the one container rather than starting a second.
+    #[serde(skip)]
+    pub sandbox_session: Option<Arc<crate::bridge::sandbox::SandboxSession>>,
 }
 
 impl crate::ownership::Owned for JobContext {
@@ -255,6 +268,7 @@ impl JobContext {
             tool_output_stash: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             user_timezone: "UTC".to_string(),
             approval_context: None,
+            sandbox_session: None,
         }
     }
 
@@ -292,6 +306,7 @@ impl JobContext {
             tool_output_stash: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             user_timezone: "UTC".to_string(),
             approval_context: None,
+            sandbox_session: None,
         }
     }
 
