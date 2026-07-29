@@ -53,6 +53,13 @@ pub struct RigAdapter<M: CompletionModel> {
     /// Default additional parameters merged into every request.
     /// Used by providers that need extra top-level fields (e.g., Ollama `think: true`).
     default_additional_params: Option<serde_json::Value>,
+    /// Whether this provider honours a per-request `think` override. Only set
+    /// (via `with_think_support(true)`) for Ollama in `create_ollama_from_registry`.
+    /// Kept `false` for the shared Anthropic/OpenAI/Tinfoil adapters so a
+    /// per-request `think` value never reaches an API that would reject it — and
+    /// so the personal assistant's default `think: true` is never disturbed on
+    /// those providers.
+    supports_think: bool,
 }
 
 impl<M: CompletionModel> RigAdapter<M> {
@@ -69,6 +76,7 @@ impl<M: CompletionModel> RigAdapter<M> {
             cache_retention: CacheRetention::None,
             unsupported_params: HashSet::new(),
             default_additional_params: None,
+            supports_think: false,
         }
     }
 
@@ -114,6 +122,19 @@ impl<M: CompletionModel> RigAdapter<M> {
     /// provider-specific top-level fields like Ollama's `think: true`.
     pub fn with_additional_params(mut self, params: serde_json::Value) -> Self {
         self.default_additional_params = Some(params);
+        self
+    }
+
+    /// Opt this provider into honouring per-request `think` overrides.
+    ///
+    /// Only Ollama sets this (`create_ollama_from_registry`). When `true`, a
+    /// `Some(bool)` on the request's `think` field is injected as a top-level
+    /// `think` param (overriding any default from `with_additional_params`).
+    /// When `false` (the default for every other provider) the per-request
+    /// `think` value is ignored entirely — the shared Anthropic/OpenAI/Tinfoil
+    /// adapters never emit a `think` param.
+    pub fn with_think_support(mut self, supports: bool) -> Self {
+        self.supports_think = supports;
         self
     }
 
@@ -607,6 +628,33 @@ fn inject_model_override(rig_req: &mut RigRequest, model_override: Option<&str>)
     }
 }
 
+/// Inject a per-request reasoning ("think") override into the rig request's
+/// `additional_params`.
+///
+/// Mirrors [`inject_model_override`]. Early-returns when `think` is `None` so
+/// the provider default (e.g. Ollama's `think: true` from
+/// `with_additional_params`) is left untouched. When `Some(b)`, `insert`s
+/// (NOT `or_insert`) so the per-request value **overrides** the default that
+/// `merge_additional_params` already placed via `entry().or_insert_with`.
+///
+/// Callers gate this on `RigAdapter::supports_think` so it never runs for the
+/// shared Anthropic/OpenAI/Tinfoil adapter.
+fn inject_think(rig_req: &mut RigRequest, think: Option<bool>) {
+    let Some(b) = think else {
+        return;
+    };
+    match rig_req.additional_params {
+        Some(ref mut params) => {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("think".to_string(), serde_json::json!(b));
+            }
+        }
+        None => {
+            rig_req.additional_params = Some(serde_json::json!({ "think": b }));
+        }
+    }
+}
+
 #[async_trait]
 impl<M> LlmProvider for RigAdapter<M>
 where
@@ -642,6 +690,7 @@ where
         mut request: CompletionRequest,
     ) -> Result<CompletionResponse, LlmError> {
         let model_override = request.take_model_override();
+        let think = request.take_think();
 
         self.strip_unsupported_completion_params(&mut request);
 
@@ -661,6 +710,9 @@ where
 
         merge_additional_params(&mut rig_req, self.default_additional_params.as_ref());
         inject_model_override(&mut rig_req, model_override.as_deref());
+        if self.supports_think {
+            inject_think(&mut rig_req, think);
+        }
 
         let response = self
             .model
@@ -699,6 +751,7 @@ where
         mut request: ToolCompletionRequest,
     ) -> Result<ToolCompletionResponse, LlmError> {
         let model_override = request.take_model_override();
+        let think = request.take_think();
 
         self.strip_unsupported_tool_params(&mut request);
 
@@ -723,6 +776,9 @@ where
 
         merge_additional_params(&mut rig_req, self.default_additional_params.as_ref());
         inject_model_override(&mut rig_req, model_override.as_deref());
+        if self.supports_think {
+            inject_think(&mut rig_req, think);
+        }
 
         let response = self
             .model
@@ -2470,6 +2526,160 @@ mod tests {
         let mut req = make_rig_request(None);
         inject_model_override(&mut req, None);
         assert!(req.additional_params.is_none());
+    }
+
+    // ── inject_think: unit-level behaviour ──────────────────────────────
+
+    #[test]
+    fn test_inject_think_noop_when_none_preserves_default() {
+        // Default think:true already merged (as `complete` does); a None
+        // per-request think must leave it untouched — the assistant safety
+        // property at the helper level.
+        let mut req = make_rig_request(Some(serde_json::json!({ "think": true })));
+        inject_think(&mut req, None);
+        assert_eq!(req.additional_params.expect("some")["think"], true);
+    }
+
+    #[test]
+    fn test_inject_think_some_false_overrides_default() {
+        // `insert` (not `or_insert`) must OVERRIDE the default think:true left
+        // by merge_additional_params.
+        let mut req = make_rig_request(Some(serde_json::json!({ "think": true })));
+        inject_think(&mut req, Some(false));
+        assert_eq!(req.additional_params.expect("some")["think"], false);
+    }
+
+    #[test]
+    fn test_inject_think_creates_params_when_none() {
+        let mut req = make_rig_request(None);
+        inject_think(&mut req, Some(true));
+        assert_eq!(
+            req.additional_params.expect("some"),
+            serde_json::json!({ "think": true })
+        );
+    }
+
+    // ── inject_think through the caller (RigAdapter::complete) ───────────
+    //
+    // The assistant-safety regression gate. These drive the real
+    // `complete` / `complete_with_tools` path so the ordering (merge default
+    // think:true → gated inject_think) and the `supports_think` gate are
+    // exercised end-to-end, not just the helper in isolation.
+
+    /// Captures the `additional_params` of the rig request it receives so the
+    /// test can assert exactly what would hit the wire.
+    #[derive(Clone)]
+    struct CapturingCompletionModel {
+        captured: std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>>,
+    }
+
+    impl CompletionModel for CapturingCompletionModel {
+        type Response = serde_json::Value;
+        type StreamingResponse = ();
+        type Client = ();
+
+        fn make(_client: &Self::Client, _model: impl Into<String>) -> Self {
+            Self {
+                captured: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            }
+        }
+
+        async fn completion(
+            &self,
+            request: RigRequest,
+        ) -> Result<rig::completion::CompletionResponse<Self::Response>, CompletionError> {
+            *self.captured.lock().expect("lock") = request.additional_params.clone();
+            Ok(rig::completion::CompletionResponse {
+                choice: OneOrMany::one(AssistantContent::text("ok")),
+                usage: RigUsage::new(),
+                raw_response: serde_json::json!({}),
+            })
+        }
+
+        async fn stream(
+            &self,
+            _request: RigRequest,
+        ) -> Result<StreamingCompletionResponse<Self::StreamingResponse>, CompletionError> {
+            Err(CompletionError::ProviderError("unsupported".to_string()))
+        }
+    }
+
+    /// Build a capturing adapter mirroring the Ollama wiring: default
+    /// think:true + think support opt-in (unless `supports_think` is false to
+    /// simulate the shared Anthropic/OpenAI/Tinfoil adapter).
+    fn capturing_adapter(
+        supports_think: bool,
+    ) -> (
+        RigAdapter<CapturingCompletionModel>,
+        std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>>,
+    ) {
+        let model = CapturingCompletionModel::make(&(), "qwen3");
+        let captured = model.captured.clone();
+        let adapter = RigAdapter::new(model, "qwen3")
+            .with_additional_params(serde_json::json!({ "think": true }))
+            .with_think_support(supports_think);
+        (adapter, captured)
+    }
+
+    #[tokio::test]
+    async fn think_some_false_with_support_sends_think_false() {
+        let (adapter, captured) = capturing_adapter(true);
+        let req = CompletionRequest::new(vec![ChatMessage::user("hi")]).with_think(false);
+        adapter.complete(req).await.expect("complete");
+        let params = captured.lock().expect("lock").clone().expect("some");
+        assert_eq!(
+            params["think"], false,
+            "a doer's think:false must override the default think:true"
+        );
+    }
+
+    #[tokio::test]
+    async fn think_none_with_support_preserves_default_true() {
+        // The personal assistant carries no per-request think → default ON.
+        let (adapter, captured) = capturing_adapter(true);
+        let req = CompletionRequest::new(vec![ChatMessage::user("hi")]);
+        adapter.complete(req).await.expect("complete");
+        let params = captured.lock().expect("lock").clone().expect("some");
+        assert_eq!(
+            params["think"], true,
+            "absent per-request think must leave the default think:true intact"
+        );
+    }
+
+    #[tokio::test]
+    async fn think_key_never_inserted_without_support() {
+        // Shared Anthropic/OpenAI/Tinfoil adapter proof: supports_think=false
+        // means even an explicit per-request think is dropped, and no default
+        // think is set here so the key must be entirely absent.
+        let model = CapturingCompletionModel::make(&(), "claude");
+        let captured = model.captured.clone();
+        // No default additional params (mirrors a non-Ollama provider), no
+        // think support.
+        let adapter = RigAdapter::new(model, "claude").with_think_support(false);
+        let req = CompletionRequest::new(vec![ChatMessage::user("hi")]).with_think(false);
+        adapter.complete(req).await.expect("complete");
+        let captured = captured.lock().expect("lock").clone();
+        let has_think = captured
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .map(|o| o.contains_key("think"))
+            .unwrap_or(false);
+        assert!(
+            !has_think,
+            "think must NEVER be inserted for a provider without think support"
+        );
+    }
+
+    #[tokio::test]
+    async fn think_some_false_with_support_sends_think_false_tool_path() {
+        // Same assertion through complete_with_tools — the doer path runs with
+        // tools, so this is the one that actually matters in production.
+        let (adapter, captured) = capturing_adapter(true);
+        let mut req = ToolCompletionRequest::new(vec![ChatMessage::user("hi")], vec![]);
+        req = req.with_think(false);
+        adapter.complete_with_tools(req).await.expect("complete");
+        let params = captured.lock().expect("lock").clone().expect("some");
+        assert_eq!(params["think"], false);
     }
 
     // ── map_rig_error: context length detection ─────────────────────────

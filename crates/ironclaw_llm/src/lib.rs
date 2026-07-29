@@ -498,10 +498,14 @@ fn create_ollama_from_registry(
 
     // Ollama's native /api/chat requires `think: true` to enable extended
     // reasoning for thinking models (Qwen3, DeepSeek-R1, Gemma 4, etc.).
-    // Non-thinking models ignore the parameter harmlessly.
+    // Non-thinking models ignore the parameter harmlessly. This stays the
+    // default-ON value the personal assistant relies on; `with_think_support`
+    // additionally lets a per-request `think` override (from a doer marker)
+    // flip it OFF for that one request without touching the default.
     let adapter = RigAdapter::new(model, &config.model)
         .with_unsupported_params(config.unsupported_params.clone())
-        .with_additional_params(serde_json::json!({ "think": true }));
+        .with_additional_params(serde_json::json!({ "think": true }))
+        .with_think_support(true);
     Ok(Arc::new(adapter))
 }
 

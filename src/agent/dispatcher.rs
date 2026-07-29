@@ -81,6 +81,36 @@ fn resolve_temperature_overrides(
     resolve_settings_temperature(None, settings_value)
 }
 
+/// Resolve the per-agent reasoning ("think") override from the inbound message
+/// metadata marker.
+///
+/// Reads `metadata["context"]["paperclip"]["reasoning"]` via serde `.get()`
+/// chains (never index-panic), the same namespace the contained-doer marker
+/// rides on. Mirrors [`resolve_temperature_overrides`] as the single visible
+/// call site for the mapping.
+///
+/// Mapping (assistant-safety critical):
+/// - `"on"`  → `Some(true)`  (force thinking on)
+/// - `"off"` → `Some(false)` (force thinking off — the doer fast path)
+/// - absent / unknown / non-string / malformed → `None`
+///
+/// **Never returns `Some(false)` for a missing/unknown marker.** A `None`
+/// leaves the provider default (`think: true`) in place, so the personal
+/// assistant — which carries no marker — keeps thinking. A `None`-vs-`Some(false)`
+/// slip here would silently disable the assistant's reasoning.
+fn resolve_reasoning_overrides(metadata: &serde_json::Value) -> Option<bool> {
+    match metadata
+        .get("context")
+        .and_then(|c| c.get("paperclip"))
+        .and_then(|p| p.get("reasoning"))
+        .and_then(|r| r.as_str())
+    {
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        _ => None,
+    }
+}
+
 fn chat_job_context(
     message: &IncomingMessage,
     thread_id: Uuid,
@@ -785,6 +815,18 @@ impl<'a> LoopDelegate for ChatDelegate<'a> {
                 && let Some(model) = selected_model_override(&value)
             {
                 reason_ctx.model_override = Some(model);
+            }
+
+            // Per-agent reasoning ("think") override: read the inbound doer
+            // marker from RAW `self.message.metadata` (NOT job_ctx.metadata,
+            // which nests inbound metadata under `notify_metadata`). Kept
+            // decoupled from the doer-session resolution and the temperature
+            // precedence — a different override category with its own signal.
+            // Behind the kill-switch: when disabled we skip the read entirely,
+            // leaving `reasoning_enabled = None` so every run falls back to the
+            // provider default (`think: true`) — the pre-change behavior.
+            if crate::config::per_agent_reasoning_enabled() {
+                reason_ctx.reasoning_enabled = resolve_reasoning_overrides(&self.message.metadata);
             }
         }
 
@@ -1995,8 +2037,9 @@ mod tests {
 
     use super::{
         capture_auth_prompt, check_auth_required, extract_auth_prompt, parse_auth_result,
-        persist_selected_auth_prompt, resolve_settings_temperature, resolve_temperature_overrides,
-        restore_selected_auth_prompt, selected_model_override, tool_call_needs_approval,
+        persist_selected_auth_prompt, resolve_reasoning_overrides, resolve_settings_temperature,
+        resolve_temperature_overrides, restore_selected_auth_prompt, selected_model_override,
+        tool_call_needs_approval,
     };
     use crate::agent::session::PendingAuthPrompt;
     use crate::generated_images::GeneratedImageSentinel;
@@ -3514,6 +3557,81 @@ mod tests {
             ),
             Some(9.0),
         );
+    }
+
+    // -------------------------------------------------------------------
+    // resolve_reasoning_overrides — per-agent thinking marker
+    //
+    // Assistant-safety regression gate: a None-vs-Some(false) slip here
+    // would silently disable the personal assistant's thinking. These lock
+    // in that only an explicit "off"/"on" string maps to Some, and every
+    // other shape (absent, unknown, non-string, nested-under-notify) → None.
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn reasoning_overrides_off_maps_to_some_false() {
+        assert_eq!(
+            resolve_reasoning_overrides(&serde_json::json!({
+                "context": { "paperclip": { "reasoning": "off" } }
+            })),
+            Some(false),
+        );
+    }
+
+    #[test]
+    fn reasoning_overrides_on_maps_to_some_true() {
+        assert_eq!(
+            resolve_reasoning_overrides(&serde_json::json!({
+                "context": { "paperclip": { "reasoning": "on" } }
+            })),
+            Some(true),
+        );
+    }
+
+    #[test]
+    fn reasoning_overrides_absent_marker_is_none_not_false() {
+        // The personal assistant carries no marker — must stay None so the
+        // provider default (think:true) is preserved.
+        assert_eq!(resolve_reasoning_overrides(&serde_json::json!({})), None);
+        // Namespace present but no reasoning key.
+        assert_eq!(
+            resolve_reasoning_overrides(&serde_json::json!({
+                "context": { "paperclip": { "project_id": "p1", "agent_id": "a1" } }
+            })),
+            None,
+        );
+    }
+
+    #[test]
+    fn reasoning_overrides_unknown_or_malformed_is_none() {
+        // Unknown string.
+        assert_eq!(
+            resolve_reasoning_overrides(&serde_json::json!({
+                "context": { "paperclip": { "reasoning": "maybe" } }
+            })),
+            None,
+        );
+        // Non-string (bool) value must not be coerced.
+        assert_eq!(
+            resolve_reasoning_overrides(&serde_json::json!({
+                "context": { "paperclip": { "reasoning": false } }
+            })),
+            None,
+        );
+    }
+
+    #[test]
+    fn reasoning_overrides_nested_under_notify_metadata_yields_none() {
+        // The marker must be read off RAW message.metadata. job_ctx.metadata
+        // nests inbound metadata under `notify_metadata`, so reading the
+        // marker there would never match — proven here so a future refactor
+        // that swaps the source is caught.
+        let job_ctx_shaped = serde_json::json!({
+            "notify_metadata": {
+                "context": { "paperclip": { "reasoning": "off" } }
+            }
+        });
+        assert_eq!(resolve_reasoning_overrides(&job_ctx_shaped), None);
     }
 
     #[test]

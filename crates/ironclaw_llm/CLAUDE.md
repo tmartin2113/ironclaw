@@ -258,6 +258,7 @@ Raw provider
 
 `RigAdapter<M>` bridges any rig-core `CompletionModel` to `LlmProvider`. It is actively used in production for all non-NEAR AI providers (OpenAI, Anthropic, Ollama, Tinfoil, OpenAI-compatible). Key behaviors:
 - **Per-request model overrides are silently ignored** (warning logged); the model is baked at construction time.
+- **Per-request reasoning (`think`) overrides ARE honoured for Ollama.** The Ollama adapter opts in via `.with_think_support(true)` (in `create_ollama_from_registry`), keeping the default-ON `think: true` from `with_additional_params` while letting a per-request `CompletionRequest::think`/`ToolCompletionRequest::think` value flip it off (or on) for a single request — the doer fast path. `inject_think` early-returns on `None` (default preserved) and `insert`s (overriding the default) on `Some`. Every other provider leaves `supports_think = false`, so `think` never reaches the shared Anthropic/OpenAI/Tinfoil adapter.
 - **OpenAI strict-mode schema normalization** is applied to all tool definitions: `additionalProperties: false`, all properties added to `required`, optional fields made nullable via `"type": ["T", "null"]`. This happens transparently at the provider boundary.
 - **System messages** are extracted into the rig-core `preamble` field (concatenated with newlines if multiple).
 - **Tool call IDs** are generated (`generated_tool_call_{seed}`) if the provider returns empty/whitespace IDs.

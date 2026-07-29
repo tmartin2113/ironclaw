@@ -264,6 +264,12 @@ pub struct ReasoningContext {
     /// 0.7 default in `respond_with_tools`. Per-request temperature from API
     /// callers takes precedence over this.
     pub temperature: Option<f32>,
+    /// Per-agent reasoning ("think") override. `Some(true)`/`Some(false)` force
+    /// thinking on/off for providers that honour it (Ollama); `None` leaves the
+    /// provider default in place (`think: true` for the assistant). Stamped onto
+    /// the completion request in `respond_with_tools` at both the tool and
+    /// no-tool call sites. Set by the dispatcher from the inbound doer marker.
+    pub reasoning_enabled: Option<bool>,
     /// Set by `execute_tool_calls` to indicate whether every tool in the last
     /// batch failed. Used by the duplicate tool call tracker in the agentic loop.
     /// Reset to `false` at the start of each iteration.
@@ -283,6 +289,7 @@ impl ReasoningContext {
             system_prompt: None,
             model_override: None,
             temperature: None,
+            reasoning_enabled: None,
             last_tool_batch_all_failed: false,
         }
     }
@@ -327,6 +334,12 @@ impl ReasoningContext {
     /// Set default temperature for LLM requests.
     pub fn with_temperature(mut self, temperature: f32) -> Self {
         self.temperature = Some(temperature);
+        self
+    }
+
+    /// Set the per-agent reasoning ("think") override for LLM requests.
+    pub fn with_reasoning(mut self, enabled: bool) -> Self {
+        self.reasoning_enabled = Some(enabled);
         self
     }
 }
@@ -812,6 +825,7 @@ Respond in JSON format:
             if let Some(ref model) = context.model_override {
                 request.model = Some(model.clone());
             }
+            request.think = context.reasoning_enabled;
 
             let response = self.llm.complete_with_tools(request).await?;
             let usage = TokenUsage {
@@ -934,6 +948,7 @@ Respond in JSON format:
             if let Some(ref model) = context.model_override {
                 request.model = Some(model.clone());
             }
+            request.think = context.reasoning_enabled;
 
             let response = self.llm.complete(request).await?;
             let pre_truncated = truncate_at_tool_tags(&response.content);

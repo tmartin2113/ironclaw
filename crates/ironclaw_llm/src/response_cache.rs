@@ -394,6 +394,7 @@ mod tests {
             max_tokens: None,
             temperature: None,
             stop_sequences: None,
+            think: None,
             metadata: Default::default(),
         }
     }
@@ -405,6 +406,7 @@ mod tests {
             max_tokens: None,
             temperature: None,
             stop_sequences: None,
+            think: None,
             metadata: Default::default(),
         }
     }
@@ -532,6 +534,7 @@ mod tests {
             max_tokens: None,
             temperature: None,
             stop_sequences: None,
+            think: None,
             metadata: Default::default(),
         };
         cached.complete(third).await.unwrap();
@@ -551,6 +554,7 @@ mod tests {
             max_tokens: None,
             temperature: None,
             stop_sequences: None,
+            think: None,
             tool_choice: None,
             metadata: Default::default(),
         };
@@ -726,6 +730,7 @@ mod tests {
                 max_tokens: None,
                 temperature: None,
                 stop_sequences: None,
+                think: None,
                 metadata: Default::default(),
             };
             cached.complete(req).await.unwrap();
@@ -742,6 +747,7 @@ mod tests {
             max_tokens: None,
             temperature: None,
             stop_sequences: None,
+            think: None,
             metadata: Default::default(),
         };
         cached.complete(req).await.unwrap();
@@ -772,6 +778,7 @@ mod tests {
                 max_tokens: None,
                 temperature: None,
                 stop_sequences: None,
+                think: None,
                 metadata: Default::default(),
             };
             cached.complete(req).await.unwrap();
@@ -785,6 +792,7 @@ mod tests {
             max_tokens: None,
             temperature: None,
             stop_sequences: None,
+            think: None,
             metadata: Default::default(),
         };
         let result = cached.complete(req).await;

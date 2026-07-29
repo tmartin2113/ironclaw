@@ -204,6 +204,10 @@ pub struct CompletionRequest {
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub stop_sequences: Option<Vec<String>>,
+    /// Optional per-request reasoning ("think") override. `Some(true)`/`Some(false)`
+    /// force thinking on/off for providers that honour it (Ollama). `None` leaves
+    /// the provider default in place. See `RigAdapter::inject_think`.
+    pub think: Option<bool>,
     /// Opaque metadata passed through to the provider (e.g. thread_id for chaining).
     pub metadata: std::collections::HashMap<String, String>,
 }
@@ -217,6 +221,7 @@ impl CompletionRequest {
             max_tokens: None,
             temperature: None,
             stop_sequences: None,
+            think: None,
             metadata: std::collections::HashMap::new(),
         }
     }
@@ -224,6 +229,12 @@ impl CompletionRequest {
     /// Set model override.
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
         self.model = Some(model.into());
+        self
+    }
+
+    /// Set the per-request reasoning ("think") override.
+    pub fn with_think(mut self, think: bool) -> Self {
+        self.think = Some(think);
         self
     }
 
@@ -244,6 +255,12 @@ impl CompletionRequest {
     pub fn take_model_override(&mut self) -> Option<String> {
         let model = self.model.take();
         normalized_model_override(model.as_deref()).map(str::to_string)
+    }
+
+    /// Take the per-request reasoning ("think") override, clearing it from the
+    /// request. Mirrors `take_model_override`.
+    pub fn take_think(&mut self) -> Option<bool> {
+        self.think.take()
     }
 }
 
@@ -349,6 +366,10 @@ pub struct ToolCompletionRequest {
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub stop_sequences: Option<Vec<String>>,
+    /// Optional per-request reasoning ("think") override. `Some(true)`/`Some(false)`
+    /// force thinking on/off for providers that honour it (Ollama). `None` leaves
+    /// the provider default in place. See `RigAdapter::inject_think`.
+    pub think: Option<bool>,
     /// How to handle tool use: "auto", "required", or "none".
     pub tool_choice: Option<String>,
     /// Opaque metadata passed through to the provider (e.g. thread_id for chaining).
@@ -365,6 +386,7 @@ impl ToolCompletionRequest {
             max_tokens: None,
             temperature: None,
             stop_sequences: None,
+            think: None,
             tool_choice: None,
             metadata: std::collections::HashMap::new(),
         }
@@ -378,6 +400,7 @@ impl ToolCompletionRequest {
             max_tokens,
             temperature,
             stop_sequences,
+            think,
             metadata,
         } = request;
         Self {
@@ -387,6 +410,7 @@ impl ToolCompletionRequest {
             max_tokens,
             temperature,
             stop_sequences,
+            think,
             tool_choice: None,
             metadata,
         }
@@ -416,6 +440,12 @@ impl ToolCompletionRequest {
         self
     }
 
+    /// Set the per-request reasoning ("think") override.
+    pub fn with_think(mut self, think: bool) -> Self {
+        self.think = Some(think);
+        self
+    }
+
     /// Set tool choice mode.
     pub fn with_tool_choice(mut self, choice: impl Into<String>) -> Self {
         self.tool_choice = Some(choice.into());
@@ -427,6 +457,12 @@ impl ToolCompletionRequest {
     pub fn take_model_override(&mut self) -> Option<String> {
         let model = self.model.take();
         normalized_model_override(model.as_deref()).map(str::to_string)
+    }
+
+    /// Take the per-request reasoning ("think") override, clearing it from the
+    /// request. Mirrors `take_model_override`.
+    pub fn take_think(&mut self) -> Option<bool> {
+        self.think.take()
     }
 }
 
@@ -640,6 +676,39 @@ mod model_override_tests {
         let mut real =
             ToolCompletionRequest::new(vec![ChatMessage::user("hi")], tools).with_model("qwen3");
         assert_eq!(real.take_model_override().as_deref(), Some("qwen3"));
+    }
+
+    #[test]
+    fn completion_request_take_think_clears() {
+        let mut req = CompletionRequest::new(vec![ChatMessage::user("hi")]).with_think(false);
+        assert_eq!(req.take_think(), Some(false));
+        // Cleared: a second take yields None so a re-used request never
+        // re-applies a stale think.
+        assert_eq!(req.take_think(), None);
+
+        // Default (no with_think) is None — never Some(false).
+        let mut bare = CompletionRequest::new(vec![ChatMessage::user("hi")]);
+        assert_eq!(bare.take_think(), None);
+    }
+
+    #[test]
+    fn tool_completion_request_take_think_clears() {
+        let mut req =
+            ToolCompletionRequest::new(vec![ChatMessage::user("hi")], vec![]).with_think(true);
+        assert_eq!(req.take_think(), Some(true));
+        assert_eq!(req.take_think(), None);
+    }
+
+    #[test]
+    fn from_completion_request_round_trips_think() {
+        // Guards the destructure in from_completion_request: a dropped field
+        // there would silently disable per-agent thinking on the tool path.
+        for think in [Some(true), Some(false), None] {
+            let mut base = CompletionRequest::new(vec![ChatMessage::user("hi")]);
+            base.think = think;
+            let tool_req = ToolCompletionRequest::from_completion_request(base, vec![]);
+            assert_eq!(tool_req.think, think, "think must survive the conversion");
+        }
     }
 }
 

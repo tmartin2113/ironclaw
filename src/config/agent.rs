@@ -172,6 +172,28 @@ impl AgentConfig {
     }
 }
 
+/// Kill-switch for per-agent reasoning ("think") control.
+///
+/// Reads `IRONCLAW_PER_AGENT_REASONING`. **Default ON**: the dispatcher reads
+/// the inbound `context.paperclip.reasoning` marker and threads a per-request
+/// `think` override into the reasoning context. When set to a falsy value
+/// (`0`/`false`/`no`/`off`/empty) the dispatcher skips the marker read entirely,
+/// so every run falls back to the hardcoded provider default (`think: true`) —
+/// exactly the pre-change behavior.
+///
+/// Deliberately a raw env read (like [`crate::config::doer_sandbox_enabled`])
+/// rather than a DB-backed setting: this is a rollback switch that must not be
+/// reconfigurable by a tenant through the settings store.
+pub fn per_agent_reasoning_enabled() -> bool {
+    match std::env::var("IRONCLAW_PER_AGENT_REASONING") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off" | ""
+        ),
+        Err(_) => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

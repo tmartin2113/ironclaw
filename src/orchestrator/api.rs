@@ -229,6 +229,7 @@ async fn llm_complete(
         max_tokens: req.max_tokens,
         temperature: req.temperature,
         stop_sequences: req.stop_sequences,
+        think: None,
         metadata: std::collections::HashMap::new(),
     };
 
@@ -260,6 +261,7 @@ async fn llm_complete_with_tools(
         max_tokens: req.max_tokens,
         temperature: req.temperature,
         stop_sequences: req.stop_sequences,
+        think: None,
         tool_choice: req.tool_choice,
         metadata: std::collections::HashMap::new(),
     };
