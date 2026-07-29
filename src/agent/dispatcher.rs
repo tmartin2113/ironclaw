@@ -676,7 +676,20 @@ impl<'a> LoopDelegate for ChatDelegate<'a> {
         // Execution-time enforcement in `execute_tool_with_safety` is the
         // defense-in-depth backstop.
         let tool_defs = if self.job_ctx.sandbox_session.is_some() {
-            tool_defs
+            // Build the doer surface from the FULL registry, not the
+            // retrieval-narrowed `tool_defs`. Per-turn retrieval narrows by
+            // relevance and routinely drops the fs/shell tools (it surfaces
+            // unrelated project tools instead), so filtering the narrowed set
+            // would leave a contained doer with ~zero file tools and unable to
+            // produce its deliverable. Filtering the full registry to the
+            // strict allowlist guarantees the doer always sees exactly the
+            // contained fs/shell surface (and nothing else — every host-effect
+            // / exfil tool is still stripped). These tools are dispatched into
+            // the container by `execute_tool_with_safety`.
+            self.agent
+                .tools()
+                .tool_definitions()
+                .await
                 .into_iter()
                 .filter(|def| crate::bridge::sandbox::is_doer_allowed_tool(&def.name))
                 .collect()
