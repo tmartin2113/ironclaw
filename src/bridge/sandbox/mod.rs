@@ -29,8 +29,8 @@
 
 mod containerized_backend;
 mod containerized_factory;
-mod doer;
 mod docker_transport;
+mod doer;
 mod filesystem_factory;
 mod intercept;
 mod lifecycle;

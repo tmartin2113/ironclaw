@@ -66,7 +66,10 @@ impl ProjectSandboxManager {
 
         // Fast path: return cached transport.
         if let Some(existing) = guard.get(&project_id) {
-            self.last_used.lock().await.insert(project_id, Instant::now());
+            self.last_used
+                .lock()
+                .await
+                .insert(project_id, Instant::now());
             return Ok(existing.clone() as Arc<dyn SandboxTransport>);
         }
 
@@ -82,7 +85,10 @@ impl ProjectSandboxManager {
         );
         let transport = Arc::new(DockerTransport::new(self.docker.clone(), container_id));
         guard.insert(project_id, transport.clone());
-        self.last_used.lock().await.insert(project_id, Instant::now());
+        self.last_used
+            .lock()
+            .await
+            .insert(project_id, Instant::now());
         Ok(transport as Arc<dyn SandboxTransport>)
     }
 

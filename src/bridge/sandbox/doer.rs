@@ -28,9 +28,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use ironclaw_engine::{
-    MountError, ProjectId, ProjectMountFactory, ProjectMounts, WorkspaceMounts,
-};
+use ironclaw_engine::{MountError, ProjectId, ProjectMountFactory, ProjectMounts, WorkspaceMounts};
 use tokio::sync::OnceCell;
 
 use crate::channels::IncomingMessage;
@@ -100,11 +98,11 @@ fn idle_reap_interval() -> Duration {
 async fn doer_sandbox_manager() -> Result<Arc<ProjectSandboxManager>, MountError> {
     DOER_MANAGER
         .get_or_try_init(|| async {
-            let docker = crate::sandbox::container::connect_docker().await.map_err(|e| {
-                MountError::Backend {
+            let docker = crate::sandbox::container::connect_docker()
+                .await
+                .map_err(|e| MountError::Backend {
                     reason: format!("connect to container socket: {e}"),
-                }
-            })?;
+                })?;
             let manager = Arc::new(ProjectSandboxManager::new(docker));
 
             // Anti-persistence idle reaper. Owned by the manager Arc; spawned
