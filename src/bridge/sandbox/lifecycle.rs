@@ -12,8 +12,8 @@ use std::path::Path;
 
 use bollard::Docker;
 use bollard::container::{
-    Config, CreateContainerOptions, ListContainersOptions, RemoveContainerOptions,
-    StartContainerOptions, StopContainerOptions,
+    Config, CreateContainerOptions, InspectContainerOptions, ListContainersOptions,
+    RemoveContainerOptions, StartContainerOptions, StopContainerOptions,
 };
 use bollard::models::{HostConfig, Mount, MountTypeEnum};
 use ironclaw_engine::{MountError, ProjectId};
@@ -76,17 +76,54 @@ pub async fn ensure_running(
         let id = c.id.ok_or_else(|| MountError::Backend {
             reason: format!("container {name} exists but Docker returned no ID"),
         })?;
-        let state = c.state.unwrap_or_default();
-        if state != "running" {
-            debug!(container = %id, state = %state, "starting existing sandbox container");
+        // Route B fail-closed reuse check. Docker/bollard cannot re-apply a
+        // HostConfig to an already-created container, so a container of this
+        // name created before the containment hardening (or by any other path)
+        // could be adopted here WITH its original — possibly bridge-networked,
+        // egress-capable — config. That is the only path by which a doer could
+        // reach the network. Before reusing, inspect the LIVE container and
+        // require egress-denied networking (network_mode == "none"); if it
+        // diverges (or we can't verify), tear it down and recreate hardened.
+        let hardened = docker
+            .inspect_container(&id, None::<InspectContainerOptions>)
+            .await
+            .ok()
+            .and_then(|d| d.host_config)
+            .and_then(|hc| hc.network_mode)
+            .is_some_and(|nm| nm == "none");
+        if !hardened {
+            warn!(
+                container = %id,
+                "existing sandbox container is not egress-denied (network_mode != none); \
+                 removing and recreating with Route B hardening"
+            );
             docker
-                .start_container(&id, None::<StartContainerOptions<String>>)
+                .remove_container(
+                    &id,
+                    Some(RemoveContainerOptions {
+                        force: true,
+                        ..Default::default()
+                    }),
+                )
                 .await
                 .map_err(|e| MountError::Backend {
-                    reason: format!("start_container({name}): {e}"),
+                    reason: format!("remove_container({name}): {e}"),
                 })?;
+            debug!(project_id = %project_id, "recreating hardened sandbox container");
+            create_container(docker, &name, host_workspace_path).await?
+        } else {
+            let state = c.state.unwrap_or_default();
+            if state != "running" {
+                debug!(container = %id, state = %state, "starting existing sandbox container");
+                docker
+                    .start_container(&id, None::<StartContainerOptions<String>>)
+                    .await
+                    .map_err(|e| MountError::Backend {
+                        reason: format!("start_container({name}): {e}"),
+                    })?;
+            }
+            id
         }
-        id
     } else {
         debug!(project_id = %project_id, "creating sandbox container");
         create_container(docker, &name, host_workspace_path).await?

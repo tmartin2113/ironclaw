@@ -731,10 +731,24 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
         );
         let tool_timeout = tool.execution_timeout();
         let start = std::time::Instant::now();
-        let result = tokio::time::timeout(tool_timeout, async {
-            tool.execute(effective_params.clone(), &job_ctx).await
-        })
-        .await;
+        let result = if job_ctx.sandbox_session.is_some() {
+            // Release-time fail-closed backstop. The debug_assert above catches
+            // this in tests, but debug_assert is compiled out in release, so a
+            // future wiring change that leaks a contained doer session into the
+            // job worker must still REFUSE here rather than execute the tool
+            // uncontained on the host. Containment never depends solely on the
+            // architectural invariant.
+            Ok(Err(crate::tools::ToolError::Sandbox(format!(
+                "doer sandbox session reached the job worker direct-execute path for tool '{}'; \
+                 refusing to run uncontained on the host",
+                tool.name()
+            ))))
+        } else {
+            tokio::time::timeout(tool_timeout, async {
+                tool.execute(effective_params.clone(), &job_ctx).await
+            })
+            .await
+        };
         let elapsed = start.elapsed();
 
         match &result {
