@@ -111,6 +111,20 @@ fn resolve_reasoning_overrides(metadata: &serde_json::Value) -> Option<bool> {
     }
 }
 
+/// When the loop enters `force_text` mode (iteration ceiling reached, repeated
+/// duplicate/failed tool calls, or repeated truncation), the turn is terminal:
+/// the model must produce a text summary, not more tool calls. `before_llm_call`
+/// swaps to the no-tools system prompt but leaves `available_tools` populated, so
+/// a model that ignores the prompt can keep calling tools straight into the
+/// `MaxIterations` ceiling — which surfaces as an opaque failure with no summary
+/// while the partial work is already committed. Actually stripping the tool
+/// surface makes the wind-down reliable.
+fn enforce_force_text_tool_strip(ctx: &mut ReasoningContext) {
+    if ctx.force_text {
+        ctx.available_tools.clear();
+    }
+}
+
 fn chat_job_context(
     message: &IncomingMessage,
     thread_id: Uuid,
@@ -829,6 +843,15 @@ impl<'a> LoopDelegate for ChatDelegate<'a> {
                 reason_ctx.reasoning_enabled = resolve_reasoning_overrides(&self.message.metadata);
             }
         }
+
+        // force_text is terminal ("no more tools this turn") — actually strip the
+        // tool surface so the model produces a text summary instead of continuing
+        // to call tools. before_llm_call swaps to the no-tools system prompt but
+        // leaves `available_tools` populated, so without this the model can ignore
+        // the prompt and keep calling tools right into the MaxIterations ceiling —
+        // which surfaces as an opaque failure with no summary and the partial work
+        // already committed. Stripping tools here makes the wind-down reliable.
+        enforce_force_text_tool_strip(reason_ctx);
 
         let llm_call_start = std::time::Instant::now();
         let output = match reasoning.respond_with_tools(reason_ctx).await {
@@ -2018,6 +2041,37 @@ mod tests {
 
     use async_trait::async_trait;
     use rust_decimal::Decimal;
+
+    #[test]
+    fn force_text_strips_available_tools_but_preserves_them_otherwise() {
+        let tool = || ironclaw_llm::ToolDefinition {
+            name: "search".to_string(),
+            description: "Search files".to_string(),
+            parameters: serde_json::json!({"type": "object"}),
+        };
+
+        // force_text -> tools stripped so the model must summarize (not keep
+        // calling tools into the MaxIterations ceiling / opaque failure).
+        let mut ctx = super::ReasoningContext::new();
+        ctx.available_tools.push(tool());
+        ctx.force_text = true;
+        super::enforce_force_text_tool_strip(&mut ctx);
+        assert!(
+            ctx.available_tools.is_empty(),
+            "force_text must strip the tool surface"
+        );
+
+        // Not force_text -> tools left intact (normal iterations keep tools).
+        let mut ctx2 = super::ReasoningContext::new();
+        ctx2.available_tools.push(tool());
+        ctx2.force_text = false;
+        super::enforce_force_text_tool_strip(&mut ctx2);
+        assert_eq!(
+            ctx2.available_tools.len(),
+            1,
+            "non-force_text iterations must keep tools available"
+        );
+    }
 
     use crate::agent::agent_loop::{Agent, AgentDeps};
     use crate::agent::cost_guard::{CostGuard, CostGuardConfig};
