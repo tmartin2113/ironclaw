@@ -42,10 +42,10 @@ use crate::traits::llm::{LlmBackend, LlmCallConfig};
 use crate::traits::store::Store;
 use crate::types::error::{EngineError, OrchestratorFailure, OrchestratorFailureKind};
 use crate::types::event::{EventKind, ThreadEvent, summarize_params};
-use crate::types::message::ThreadMessage;
+use crate::types::message::{MessageRole, ThreadMessage};
 use crate::types::project::ProjectId;
 use crate::types::shared_owner_id;
-use crate::types::step::{ActionCall, StepId, TokenUsage};
+use crate::types::step::{ActionCall, LlmResponse, StepId, TokenUsage};
 use crate::types::thread::{ActiveSkillProvenance, Thread, ThreadState};
 
 /// The compiled-in default orchestrator (v0).
@@ -722,6 +722,127 @@ struct LlmCompleteDeps<'a> {
     platform_info: Option<&'a crate::executor::prompt::PlatformInfo>,
 }
 
+/// Opt-in in-engine context compaction. When `thread.config.enable_compaction`
+/// is set and the thread's own history exceeds
+/// `model_context_limit * compaction_threshold`, summarize the OLDER messages
+/// (routed to the cheap sub-call model via `depth+1`) and replace them with one
+/// summary message — keeping any leading system prompt and the most recent turns.
+/// This bounds what the model receives so a long conversation is compacted rather
+/// than silently truncated. Best-effort: on any summary failure the history is
+/// left untouched and the turn proceeds normally.
+async fn maybe_compact_context(
+    thread: &mut Thread,
+    llm: &Arc<dyn LlmBackend>,
+    total_tokens: &mut TokenUsage,
+) {
+    if !thread.config.enable_compaction {
+        return;
+    }
+    let est = |ms: &[ThreadMessage]| -> usize {
+        ms.iter().map(|m| m.content.len()).sum::<usize>() / 4
+    };
+    let limit = (thread.config.model_context_limit as f64 * thread.config.compaction_threshold) as usize;
+    let total_est = est(&thread.messages);
+    if total_est <= limit || thread.messages.len() < 4 {
+        return;
+    }
+
+    // Keep a leading system prompt, if present.
+    let lead_system = matches!(
+        thread.messages.first().map(|m| &m.role),
+        Some(MessageRole::System)
+    );
+    let start = if lead_system { 1 } else { 0 };
+
+    // Keep the most recent messages up to ~half the limit; summarize the rest.
+    let recent_budget = limit / 2;
+    let mut acc = 0usize;
+    let mut split = thread.messages.len();
+    while split > start {
+        let c = thread.messages[split - 1].content.len() / 4;
+        if acc + c > recent_budget {
+            break;
+        }
+        acc += c;
+        split -= 1;
+    }
+    if split <= start {
+        return; // everything recent fits — nothing old to summarize
+    }
+
+    // Clone the pieces we keep BEFORE the await so no borrow of thread.messages
+    // spans the summary call.
+    let lead = if lead_system {
+        Some(thread.messages[0].clone())
+    } else {
+        None
+    };
+    let recent: Vec<ThreadMessage> = thread.messages[split..].to_vec();
+    let n_old = split - start;
+    let mut rendered = String::new();
+    for m in &thread.messages[start..split] {
+        let role = match m.role {
+            MessageRole::System => "system",
+            MessageRole::User => "user",
+            MessageRole::Assistant => "assistant",
+            MessageRole::ActionResult => "tool_result",
+        };
+        rendered.push_str(role);
+        rendered.push_str(": ");
+        rendered.push_str(&m.content);
+        rendered.push('\n');
+    }
+
+    let summary_msgs = vec![
+        ThreadMessage::system(
+            "You are compacting a long agent conversation to fit the context window. \
+             Summarize the messages below, preserving key facts, decisions, tool results, \
+             and any open threads. Output ONLY the summary — concise but complete.",
+        ),
+        ThreadMessage::user(rendered),
+    ];
+    let cfg = LlmCallConfig {
+        max_tokens: Some(1500),
+        temperature: Some(0.3),
+        force_text: true,
+        depth: thread.config.depth.saturating_add(1), // sub-call → cheap-model routing
+        model: None,
+        metadata: HashMap::new(),
+    };
+    let summary = match llm.complete(&summary_msgs, &[], &cfg).await {
+        Ok(out) => {
+            total_tokens.input_tokens += out.usage.input_tokens;
+            total_tokens.output_tokens += out.usage.output_tokens;
+            total_tokens.cost_usd += out.usage.cost_usd;
+            match out.response {
+                LlmResponse::Text(t) => t,
+                _ => {
+                    warn!("engine compaction: summary returned non-text; leaving history intact");
+                    return;
+                }
+            }
+        }
+        Err(e) => {
+            warn!("engine compaction: summary call failed ({e}); leaving history intact");
+            return;
+        }
+    };
+
+    let mut new_msgs: Vec<ThreadMessage> = Vec::with_capacity(recent.len() + 2);
+    if let Some(l) = lead {
+        new_msgs.push(l);
+    }
+    new_msgs.push(ThreadMessage::system(format!(
+        "[Earlier conversation compacted — {n_old} messages summarized]\n{summary}"
+    )));
+    new_msgs.extend(recent);
+    let after_est = est(&new_msgs);
+    tracing::info!(
+        "engine compaction: summarized {n_old} msgs; context est {total_est} → {after_est} tokens (limit {limit})"
+    );
+    thread.messages = new_msgs;
+}
+
 /// Handle `__llm_complete__(messages, actions, config)`.
 ///
 /// Calls the LLM and returns the response as a dict:
@@ -738,6 +859,11 @@ async fn handle_llm_complete(
 
     let explicit_messages = args.first().map(monty_to_json).filter(|v| !v.is_null());
     let explicit_config = args.get(2).map(monty_to_json).filter(|v| !v.is_null());
+    // Opt-in in-engine compaction — only when we'd use the thread's OWN history
+    // (not caller-supplied messages). Bounds the model's context on long threads.
+    if explicit_messages.is_none() {
+        maybe_compact_context(thread, deps.llm, total_tokens).await;
+    }
     let mut messages = explicit_messages
         .as_ref()
         .and_then(json_to_thread_messages)
@@ -4272,6 +4398,99 @@ mod tests {
                 usage: crate::types::step::TokenUsage::default(),
             })
         }
+    }
+
+    /// Mock LLM for compaction tests: returns a fixed summary and records the
+    /// `depth` of each call (compaction must route to the cheap sub-call, depth+1).
+    struct SummaryLlm {
+        depths: tokio::sync::Mutex<Vec<u32>>,
+    }
+    #[async_trait::async_trait]
+    impl LlmBackend for SummaryLlm {
+        fn model_name(&self) -> &str {
+            "summary"
+        }
+        async fn complete(
+            &self,
+            _messages: &[ThreadMessage],
+            _actions: &[crate::types::capability::ActionDef],
+            config: &LlmCallConfig,
+        ) -> Result<crate::traits::llm::LlmOutput, EngineError> {
+            self.depths.lock().await.push(config.depth);
+            Ok(crate::traits::llm::LlmOutput {
+                response: crate::types::step::LlmResponse::Text("COMPACTED_SUMMARY".into()),
+                usage: crate::types::step::TokenUsage::default(),
+            })
+        }
+    }
+
+    fn compaction_thread(enable: bool, turns: usize) -> Thread {
+        let mut t = Thread::new(
+            "goal",
+            crate::types::thread::ThreadType::Foreground,
+            ProjectId::new(),
+            "user",
+            crate::types::thread::ThreadConfig::default(),
+        );
+        t.config.enable_compaction = enable;
+        t.config.model_context_limit = 100; // limit * 0.85 = 85 tokens ≈ 340 chars
+        t.config.compaction_threshold = 0.85;
+        let mut msgs = vec![ThreadMessage::system("SYSTEM PROMPT")];
+        for i in 0..turns {
+            msgs.push(ThreadMessage::user(format!("user {i} {}", "x".repeat(80))));
+            msgs.push(ThreadMessage::assistant(format!("reply {i} {}", "y".repeat(80))));
+        }
+        t.messages = msgs;
+        t
+    }
+
+    #[tokio::test]
+    async fn compaction_summarizes_over_threshold_keeping_system_and_recent() {
+        let concrete = Arc::new(SummaryLlm {
+            depths: Default::default(),
+        });
+        let llm: Arc<dyn LlmBackend> = concrete.clone();
+        let mut thread = compaction_thread(true, 12); // 25 msgs, ~660 tok >> 85
+        let n_before = thread.messages.len();
+        let mut tokens = TokenUsage::default();
+        maybe_compact_context(&mut thread, &llm, &mut tokens).await;
+        assert!(
+            thread.messages.len() < n_before,
+            "compaction should shrink history ({n_before} -> {})",
+            thread.messages.len()
+        );
+        assert!(matches!(thread.messages[0].role, MessageRole::System));
+        assert_eq!(
+            thread.messages[0].content, "SYSTEM PROMPT",
+            "leading system prompt preserved"
+        );
+        assert!(
+            thread.messages.iter().any(|m| m
+                .content
+                .contains("Earlier conversation compacted")
+                && m.content.contains("COMPACTED_SUMMARY")),
+            "summary message injected"
+        );
+        let depths = concrete.depths.lock().await;
+        assert_eq!(depths.len(), 1, "exactly one summary call");
+        assert_eq!(depths[0], 1, "summary routed to cheap sub-call (depth+1)");
+    }
+
+    #[tokio::test]
+    async fn compaction_noop_when_disabled_or_small() {
+        let llm: Arc<dyn LlmBackend> = Arc::new(SummaryLlm {
+            depths: Default::default(),
+        });
+        let mut disabled = compaction_thread(false, 12); // over threshold but disabled
+        let before = disabled.messages.len();
+        let mut tokens = TokenUsage::default();
+        maybe_compact_context(&mut disabled, &llm, &mut tokens).await;
+        assert_eq!(disabled.messages.len(), before, "disabled -> untouched");
+
+        let mut small = compaction_thread(true, 1); // enabled but under threshold
+        let before2 = small.messages.len();
+        maybe_compact_context(&mut small, &llm, &mut tokens).await;
+        assert_eq!(small.messages.len(), before2, "under threshold -> untouched");
     }
 
     /// No-op effect executor — handle_llm_complete only consults it for

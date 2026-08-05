@@ -171,7 +171,11 @@ impl Default for ThreadConfig {
             max_consecutive_errors: Some(5),
             max_budget_usd: None,
             model_context_limit: 128_000,
-            enable_compaction: false,
+            // Ships Path B: in-engine compaction on by default so long conversations
+            // on ANY gateway consumer are bounded rather than silently truncated by
+            // the model. Only fires above model_context_limit*threshold (~109k), so
+            // short threads are unaffected; callers can still set false to opt out.
+            enable_compaction: true,
             compaction_threshold: 0.85,
             depth: 0,
             max_depth: 1,
