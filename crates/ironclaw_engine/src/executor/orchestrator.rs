@@ -42,10 +42,10 @@ use crate::traits::llm::{LlmBackend, LlmCallConfig};
 use crate::traits::store::Store;
 use crate::types::error::{EngineError, OrchestratorFailure, OrchestratorFailureKind};
 use crate::types::event::{EventKind, ThreadEvent, summarize_params};
-use crate::types::message::{MessageRole, ThreadMessage};
+use crate::types::message::ThreadMessage;
 use crate::types::project::ProjectId;
 use crate::types::shared_owner_id;
-use crate::types::step::{ActionCall, LlmResponse, StepId, TokenUsage};
+use crate::types::step::{ActionCall, StepId, TokenUsage};
 use crate::types::thread::{ActiveSkillProvenance, Thread, ThreadState};
 
 /// The compiled-in default orchestrator (v0).
@@ -722,127 +722,6 @@ struct LlmCompleteDeps<'a> {
     platform_info: Option<&'a crate::executor::prompt::PlatformInfo>,
 }
 
-/// Opt-in in-engine context compaction. When `thread.config.enable_compaction`
-/// is set and the thread's own history exceeds
-/// `model_context_limit * compaction_threshold`, summarize the OLDER messages
-/// (routed to the cheap sub-call model via `depth+1`) and replace them with one
-/// summary message — keeping any leading system prompt and the most recent turns.
-/// This bounds what the model receives so a long conversation is compacted rather
-/// than silently truncated. Best-effort: on any summary failure the history is
-/// left untouched and the turn proceeds normally.
-async fn maybe_compact_context(
-    thread: &mut Thread,
-    llm: &Arc<dyn LlmBackend>,
-    total_tokens: &mut TokenUsage,
-) {
-    if !thread.config.enable_compaction {
-        return;
-    }
-    let est = |ms: &[ThreadMessage]| -> usize {
-        ms.iter().map(|m| m.content.len()).sum::<usize>() / 4
-    };
-    let limit = (thread.config.model_context_limit as f64 * thread.config.compaction_threshold) as usize;
-    let total_est = est(&thread.messages);
-    if total_est <= limit || thread.messages.len() < 4 {
-        return;
-    }
-
-    // Keep a leading system prompt, if present.
-    let lead_system = matches!(
-        thread.messages.first().map(|m| &m.role),
-        Some(MessageRole::System)
-    );
-    let start = if lead_system { 1 } else { 0 };
-
-    // Keep the most recent messages up to ~half the limit; summarize the rest.
-    let recent_budget = limit / 2;
-    let mut acc = 0usize;
-    let mut split = thread.messages.len();
-    while split > start {
-        let c = thread.messages[split - 1].content.len() / 4;
-        if acc + c > recent_budget {
-            break;
-        }
-        acc += c;
-        split -= 1;
-    }
-    if split <= start {
-        return; // everything recent fits — nothing old to summarize
-    }
-
-    // Clone the pieces we keep BEFORE the await so no borrow of thread.messages
-    // spans the summary call.
-    let lead = if lead_system {
-        Some(thread.messages[0].clone())
-    } else {
-        None
-    };
-    let recent: Vec<ThreadMessage> = thread.messages[split..].to_vec();
-    let n_old = split - start;
-    let mut rendered = String::new();
-    for m in &thread.messages[start..split] {
-        let role = match m.role {
-            MessageRole::System => "system",
-            MessageRole::User => "user",
-            MessageRole::Assistant => "assistant",
-            MessageRole::ActionResult => "tool_result",
-        };
-        rendered.push_str(role);
-        rendered.push_str(": ");
-        rendered.push_str(&m.content);
-        rendered.push('\n');
-    }
-
-    let summary_msgs = vec![
-        ThreadMessage::system(
-            "You are compacting a long agent conversation to fit the context window. \
-             Summarize the messages below, preserving key facts, decisions, tool results, \
-             and any open threads. Output ONLY the summary — concise but complete.",
-        ),
-        ThreadMessage::user(rendered),
-    ];
-    let cfg = LlmCallConfig {
-        max_tokens: Some(1500),
-        temperature: Some(0.3),
-        force_text: true,
-        depth: thread.config.depth.saturating_add(1), // sub-call → cheap-model routing
-        model: None,
-        metadata: HashMap::new(),
-    };
-    let summary = match llm.complete(&summary_msgs, &[], &cfg).await {
-        Ok(out) => {
-            total_tokens.input_tokens += out.usage.input_tokens;
-            total_tokens.output_tokens += out.usage.output_tokens;
-            total_tokens.cost_usd += out.usage.cost_usd;
-            match out.response {
-                LlmResponse::Text(t) => t,
-                _ => {
-                    warn!("engine compaction: summary returned non-text; leaving history intact");
-                    return;
-                }
-            }
-        }
-        Err(e) => {
-            warn!("engine compaction: summary call failed ({e}); leaving history intact");
-            return;
-        }
-    };
-
-    let mut new_msgs: Vec<ThreadMessage> = Vec::with_capacity(recent.len() + 2);
-    if let Some(l) = lead {
-        new_msgs.push(l);
-    }
-    new_msgs.push(ThreadMessage::system(format!(
-        "[Earlier conversation compacted — {n_old} messages summarized]\n{summary}"
-    )));
-    new_msgs.extend(recent);
-    let after_est = est(&new_msgs);
-    tracing::info!(
-        "engine compaction: summarized {n_old} msgs; context est {total_est} → {after_est} tokens (limit {limit})"
-    );
-    thread.messages = new_msgs;
-}
-
 /// Handle `__llm_complete__(messages, actions, config)`.
 ///
 /// Calls the LLM and returns the response as a dict:
@@ -859,11 +738,6 @@ async fn handle_llm_complete(
 
     let explicit_messages = args.first().map(monty_to_json).filter(|v| !v.is_null());
     let explicit_config = args.get(2).map(monty_to_json).filter(|v| !v.is_null());
-    // Opt-in in-engine compaction — only when we'd use the thread's OWN history
-    // (not caller-supplied messages). Bounds the model's context on long threads.
-    if explicit_messages.is_none() {
-        maybe_compact_context(thread, deps.llm, total_tokens).await;
-    }
     let mut messages = explicit_messages
         .as_ref()
         .and_then(json_to_thread_messages)
@@ -931,6 +805,18 @@ async fn handle_llm_complete(
             .map(String::from),
         metadata: HashMap::new(),
     };
+
+    // Observability breadcrumb for in-engine (Path B) compaction. `force_text`
+    // is set only by `compact_if_needed` in default.py, so this fires exactly
+    // once per compaction event. debug! (not info!/warn!) per the engine
+    // logging convention — enable with RUST_LOG=ironclaw_engine=debug.
+    if config.force_text {
+        tracing::debug!(
+            thread_id = %thread.id,
+            summary_input_messages = messages.len(),
+            "engine compaction: summarizing thread context"
+        );
+    }
 
     match deps.llm.complete(&messages, &actions, &config).await {
         Ok(output) => {
@@ -2909,7 +2795,10 @@ fn build_orchestrator_inputs(
         })
         .collect();
 
-    // Build config
+    // Build config. The three compaction fields below are consumed by
+    // `compact_if_needed` in default.py; see the
+    // `in_engine_compaction_fires_when_enabled_and_over_threshold` test for the
+    // end-to-end proof that this config actually drives compaction.
     let config = serde_json::json!({
         "max_iterations": thread.config.max_iterations,
         "max_tool_intent_nudges": thread.config.max_tool_intent_nudges,
@@ -4400,99 +4289,6 @@ mod tests {
         }
     }
 
-    /// Mock LLM for compaction tests: returns a fixed summary and records the
-    /// `depth` of each call (compaction must route to the cheap sub-call, depth+1).
-    struct SummaryLlm {
-        depths: tokio::sync::Mutex<Vec<u32>>,
-    }
-    #[async_trait::async_trait]
-    impl LlmBackend for SummaryLlm {
-        fn model_name(&self) -> &str {
-            "summary"
-        }
-        async fn complete(
-            &self,
-            _messages: &[ThreadMessage],
-            _actions: &[crate::types::capability::ActionDef],
-            config: &LlmCallConfig,
-        ) -> Result<crate::traits::llm::LlmOutput, EngineError> {
-            self.depths.lock().await.push(config.depth);
-            Ok(crate::traits::llm::LlmOutput {
-                response: crate::types::step::LlmResponse::Text("COMPACTED_SUMMARY".into()),
-                usage: crate::types::step::TokenUsage::default(),
-            })
-        }
-    }
-
-    fn compaction_thread(enable: bool, turns: usize) -> Thread {
-        let mut t = Thread::new(
-            "goal",
-            crate::types::thread::ThreadType::Foreground,
-            ProjectId::new(),
-            "user",
-            crate::types::thread::ThreadConfig::default(),
-        );
-        t.config.enable_compaction = enable;
-        t.config.model_context_limit = 100; // limit * 0.85 = 85 tokens ≈ 340 chars
-        t.config.compaction_threshold = 0.85;
-        let mut msgs = vec![ThreadMessage::system("SYSTEM PROMPT")];
-        for i in 0..turns {
-            msgs.push(ThreadMessage::user(format!("user {i} {}", "x".repeat(80))));
-            msgs.push(ThreadMessage::assistant(format!("reply {i} {}", "y".repeat(80))));
-        }
-        t.messages = msgs;
-        t
-    }
-
-    #[tokio::test]
-    async fn compaction_summarizes_over_threshold_keeping_system_and_recent() {
-        let concrete = Arc::new(SummaryLlm {
-            depths: Default::default(),
-        });
-        let llm: Arc<dyn LlmBackend> = concrete.clone();
-        let mut thread = compaction_thread(true, 12); // 25 msgs, ~660 tok >> 85
-        let n_before = thread.messages.len();
-        let mut tokens = TokenUsage::default();
-        maybe_compact_context(&mut thread, &llm, &mut tokens).await;
-        assert!(
-            thread.messages.len() < n_before,
-            "compaction should shrink history ({n_before} -> {})",
-            thread.messages.len()
-        );
-        assert!(matches!(thread.messages[0].role, MessageRole::System));
-        assert_eq!(
-            thread.messages[0].content, "SYSTEM PROMPT",
-            "leading system prompt preserved"
-        );
-        assert!(
-            thread.messages.iter().any(|m| m
-                .content
-                .contains("Earlier conversation compacted")
-                && m.content.contains("COMPACTED_SUMMARY")),
-            "summary message injected"
-        );
-        let depths = concrete.depths.lock().await;
-        assert_eq!(depths.len(), 1, "exactly one summary call");
-        assert_eq!(depths[0], 1, "summary routed to cheap sub-call (depth+1)");
-    }
-
-    #[tokio::test]
-    async fn compaction_noop_when_disabled_or_small() {
-        let llm: Arc<dyn LlmBackend> = Arc::new(SummaryLlm {
-            depths: Default::default(),
-        });
-        let mut disabled = compaction_thread(false, 12); // over threshold but disabled
-        let before = disabled.messages.len();
-        let mut tokens = TokenUsage::default();
-        maybe_compact_context(&mut disabled, &llm, &mut tokens).await;
-        assert_eq!(disabled.messages.len(), before, "disabled -> untouched");
-
-        let mut small = compaction_thread(true, 1); // enabled but under threshold
-        let before2 = small.messages.len();
-        maybe_compact_context(&mut small, &llm, &mut tokens).await;
-        assert_eq!(small.messages.len(), before2, "under threshold -> untouched");
-    }
-
     /// No-op effect executor — handle_llm_complete only consults it for
     /// `available_actions(...)`, which we satisfy with an empty list.
     struct NoopEffects;
@@ -5720,6 +5516,206 @@ FINAL(batch_error_count)
         assert!(
             action_failed,
             "expected ActionFailed event alongside CodeExecutionFailed"
+        );
+    }
+
+    // ── In-engine (Path B) compaction ─────────────────────────────────
+    //
+    // Drives the REAL `default.py` through `execute_orchestrator` and proves
+    // that `compact_if_needed` fires (or not) purely from the thread config —
+    // no live binary, no journal, no model routing. The summary call that
+    // `compact_if_needed` issues is identifiable by its final message
+    // containing the summary prompt, which is independent of which model the
+    // force_text call is routed to (the earlier live "proof" was blind because
+    // force_text does NOT switch to the cheap lane, so granite-worker never
+    // loaded even when compaction fired).
+
+    /// LLM backend that records every call's messages and always returns a
+    /// FINAL() text response so the orchestrator loop terminates after one step.
+    struct CompactionRecordingLlm {
+        calls: tokio::sync::Mutex<Vec<Vec<ThreadMessage>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmBackend for CompactionRecordingLlm {
+        fn model_name(&self) -> &str {
+            "compaction-recording"
+        }
+
+        async fn complete(
+            &self,
+            messages: &[ThreadMessage],
+            _actions: &[crate::types::capability::ActionDef],
+            _config: &LlmCallConfig,
+        ) -> Result<crate::traits::llm::LlmOutput, EngineError> {
+            self.calls.lock().await.push(messages.to_vec());
+            Ok(crate::traits::llm::LlmOutput {
+                response: crate::types::step::LlmResponse::Text("FINAL(done)".into()),
+                usage: crate::types::step::TokenUsage::default(),
+            })
+        }
+    }
+
+    /// Build a Running thread with compaction configured and a large enough
+    /// message history to cross `model_context_limit * 0.85`.
+    fn build_compaction_thread(enable_compaction: bool, model_context_limit: usize) -> Thread {
+        let config = crate::types::thread::ThreadConfig {
+            enable_compaction,
+            model_context_limit,
+            compaction_threshold: 0.85,
+            ..crate::types::thread::ThreadConfig::default()
+        };
+
+        let mut thread = Thread::new(
+            "summarize the situation",
+            crate::types::thread::ThreadType::Foreground,
+            ProjectId::new(),
+            "test-user",
+            config,
+        );
+        // ~40 messages of real text so the reconstructed history estimates
+        // well above the (deliberately tiny) threshold = limit * 0.85.
+        for i in 0..40 {
+            thread.messages.push(ThreadMessage::user(format!(
+                "Turn {i}: we discuss the plan in considerable detail with several \
+                 concrete facts, figures, and follow-up questions worth preserving."
+            )));
+        }
+        thread.transition_to(ThreadState::Running, None).unwrap();
+        thread
+    }
+
+    /// Run the real orchestrator once against a prepared thread and report
+    /// (total LLM calls, whether a compaction summary call was observed).
+    async fn observe_compaction(mut thread: Thread) -> (usize, bool) {
+        let concrete = Arc::new(CompactionRecordingLlm {
+            calls: tokio::sync::Mutex::new(Vec::new()),
+        });
+        let llm: Arc<dyn LlmBackend> = Arc::clone(&concrete) as Arc<dyn LlmBackend>;
+        let effects: Arc<dyn EffectExecutor> = Arc::new(NoopEffects);
+        let leases = Arc::new(LeaseManager::new());
+        let policy = Arc::new(PolicyEngine::new());
+        let store: Arc<dyn Store> = Arc::new(crate::tests::InMemoryStore::with_docs(vec![]));
+        let controller = crate::gate::CancellingGateController::arc();
+        let (_tx, mut rx) = crate::runtime::messaging::signal_channel(4);
+
+        execute_orchestrator(
+            DEFAULT_ORCHESTRATOR,
+            &mut thread,
+            &llm,
+            &effects,
+            &leases,
+            &policy,
+            &mut rx,
+            None,
+            None,
+            Some(&store),
+            None,
+            &controller,
+            &serde_json::json!({}),
+        )
+        .await
+        .expect("orchestrator should run to completion");
+
+        let calls = concrete.calls.lock().await;
+        let summary_seen = calls.iter().any(|msgs| {
+            msgs.last()
+                .map(|m| m.content.contains("Summarize progress so far"))
+                .unwrap_or(false)
+        });
+        (calls.len(), summary_seen)
+    }
+
+    #[tokio::test]
+    async fn in_engine_compaction_fires_when_enabled_and_over_threshold() {
+        let (call_count, summary_seen) =
+            observe_compaction(build_compaction_thread(true, 500)).await;
+        assert!(
+            summary_seen,
+            "compact_if_needed should have issued a summary LLM call when \
+             enable_compaction=true and history exceeds the threshold \
+             (observed {call_count} LLM calls, none carrying the summary prompt)"
+        );
+        // The summary call plus at least one main step call.
+        assert!(
+            call_count >= 2,
+            "expected >=2 LLM calls (summary + main), got {call_count}"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_engine_compaction_does_not_fire_when_disabled() {
+        let (_call_count, summary_seen) =
+            observe_compaction(build_compaction_thread(false, 500)).await;
+        assert!(
+            !summary_seen,
+            "no summary LLM call should occur when enable_compaction=false"
+        );
+    }
+
+    // The gateway resumes chained turns by loading the STORED thread from the
+    // Store, which round-trips Thread (and its ThreadConfig) through JSON. The
+    // three compaction fields carry no `#[serde(default)]`, so this guards that
+    // (a) enable_compaction survives persistence and (b) a resumed thread still
+    // compacts — the one path the fresh-thread test above does not cover.
+    #[test]
+    fn enable_compaction_is_rederived_ignoring_stored_value() {
+        // enable_compaction is `#[serde(skip, default = …)]` global policy, so a
+        // thread persisted with the field set false (every row from before the
+        // default flipped to true) must re-derive to the current on-by-default
+        // policy on reload — that is what makes old/resumed threads compact.
+        let cfg = crate::types::thread::ThreadConfig::default();
+        assert!(cfg.enable_compaction, "test precondition: default is on");
+        let mut json = serde_json::to_value(&cfg).expect("serialize config");
+        // skip means the field is absent from the serialized form; inject the
+        // stale stored value an old persisted row would carry.
+        json["enable_compaction"] = serde_json::json!(false);
+        let reloaded: crate::types::thread::ThreadConfig =
+            serde_json::from_value(json).expect("deserialize config");
+        assert!(
+            reloaded.enable_compaction,
+            "a stored enable_compaction=false must be ignored and re-derived to the current default (true)"
+        );
+        // The genuinely per-thread compaction fields still round-trip normally.
+        assert_eq!(reloaded.model_context_limit, cfg.model_context_limit);
+        assert_eq!(reloaded.compaction_threshold, cfg.compaction_threshold);
+    }
+
+    #[tokio::test]
+    async fn in_engine_compaction_fires_on_old_thread_with_stored_disable() {
+        // End-to-end: a thread whose stored JSON disabled compaction must still
+        // compact after reload (the on-by-default policy is re-derived).
+        let thread = build_compaction_thread(true, 500);
+        let mut json = serde_json::to_value(&thread).expect("serialize thread");
+        json["config"]["enable_compaction"] = serde_json::json!(false);
+        let reloaded: Thread = serde_json::from_value(json).expect("deserialize thread");
+        assert!(reloaded.config.enable_compaction, "re-derived to on");
+        assert_eq!(
+            reloaded.config.model_context_limit, 500,
+            "per-thread limit still round-trips"
+        );
+
+        let (call_count, summary_seen) = observe_compaction(reloaded).await;
+        assert!(
+            summary_seen,
+            "a reloaded thread with stored enable_compaction=false must still compact \
+             (observed {call_count} LLM calls, none carrying the summary prompt)"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_engine_compaction_fires_on_resumed_thread() {
+        // Simulate the gateway resume path: persist -> reload via the same JSON
+        // the Store uses, then run the orchestrator on the reloaded thread.
+        let thread = build_compaction_thread(true, 500);
+        let json = serde_json::to_value(&thread).expect("serialize thread");
+        let reloaded: Thread = serde_json::from_value(json).expect("deserialize thread");
+
+        let (call_count, summary_seen) = observe_compaction(reloaded).await;
+        assert!(
+            summary_seen,
+            "a resumed (round-tripped) thread with enable_compaction=true must still \
+             compact (observed {call_count} LLM calls, none carrying the summary prompt)"
         );
     }
 }

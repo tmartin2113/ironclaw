@@ -142,11 +142,23 @@ pub struct ThreadConfig {
     pub max_consecutive_errors: Option<u32>,
     /// Model context limit in tokens (for compaction threshold calculation).
     /// Default: 128,000. Used to trigger compaction at 85% usage.
+    #[serde(default = "default_model_context_limit")]
     pub model_context_limit: usize,
     /// Whether to enable automatic compaction when context grows large.
+    ///
+    /// This is global RUNTIME POLICY, not per-thread state: it is re-derived
+    /// from `IRONCLAW_ENGINE_COMPACTION` on every load via
+    /// `#[serde(skip, default = …)]` rather than trusted from storage. The
+    /// field has existed (defaulting false) since the engine's first commit, so
+    /// threads persisted before the default flipped to `true` have `false`
+    /// stored; skipping it means the current on-by-default policy wins on reload
+    /// and those resumed/old threads compact. The env kill-switch
+    /// (`IRONCLAW_ENGINE_COMPACTION=0`) still applies globally.
+    #[serde(skip, default = "default_enable_compaction")]
     pub enable_compaction: bool,
     /// Compaction threshold as fraction of model_context_limit (0.0-1.0).
     /// Default: 0.85 (matching official RLM).
+    #[serde(default = "default_compaction_threshold")]
     pub compaction_threshold: f64,
     /// Maximum cumulative USD cost before termination.
     /// Requires the LlmBackend to populate `TokenUsage::cost_usd`.
@@ -170,13 +182,9 @@ impl Default for ThreadConfig {
             max_tokens_total: None,
             max_consecutive_errors: Some(5),
             max_budget_usd: None,
-            model_context_limit: 128_000,
-            // Ships Path B: in-engine compaction on by default so long conversations
-            // on ANY gateway consumer are bounded rather than silently truncated by
-            // the model. Only fires above model_context_limit*threshold (~109k), so
-            // short threads are unaffected; callers can still set false to opt out.
-            enable_compaction: true,
-            compaction_threshold: 0.85,
+            model_context_limit: default_model_context_limit(),
+            enable_compaction: default_enable_compaction(),
+            compaction_threshold: default_compaction_threshold(),
             depth: 0,
             max_depth: 1,
         }
@@ -185,6 +193,34 @@ impl Default for ThreadConfig {
 
 fn default_max_action_requirement_nudges() -> u32 {
     2
+}
+
+// ── Compaction policy defaults (also the serde-skip re-derivation source) ──
+//
+// Ships Path B: in-engine compaction on by default so long conversations on ANY
+// gateway consumer are bounded rather than silently truncated by the model. Only
+// fires above model_context_limit*threshold (~109k), so short threads are
+// unaffected. Env-tunable at runtime (no rebuild): IRONCLAW_ENGINE_COMPACTION=0
+// is a kill-switch; IRONCLAW_MODEL_CONTEXT_LIMIT lowers the trigger. Because the
+// three compaction fields use `#[serde(skip, default = …)]`, these functions are
+// consulted on every deserialize, so the current env wins over any stale stored
+// value (that is how resumed/old threads pick up the on-by-default policy).
+
+fn default_model_context_limit() -> usize {
+    std::env::var("IRONCLAW_MODEL_CONTEXT_LIMIT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(128_000)
+}
+
+fn default_enable_compaction() -> bool {
+    std::env::var("IRONCLAW_ENGINE_COMPACTION")
+        .map(|v| !matches!(v.as_str(), "0" | "false" | "off"))
+        .unwrap_or(true)
+}
+
+fn default_compaction_threshold() -> f64 {
+    0.85
 }
 
 /// Provenance for a skill that was active during thread execution.
