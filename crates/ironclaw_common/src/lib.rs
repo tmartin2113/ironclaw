@@ -34,6 +34,13 @@ pub use util::{truncate_for_preview, truncate_preview};
 /// A single source of truth prevents the two from drifting.
 pub const MAX_WORKER_ITERATIONS: u32 = 500;
 
+/// Minimum worker agent loop iterations. A one-iteration budget is structurally
+/// un-completable: the loop needs one iteration to act and at least one more to
+/// observe the result and signal completion, so `max_iterations = 1` always
+/// trips the cap and marks an otherwise-successful job `Failed`. Floor every
+/// worker budget here so no caller (tool param, API) can create such a job.
+pub const MIN_WORKER_ITERATIONS: u32 = 2;
+
 // ─── Reborn cost-based budget invariants ────────────────────────────────────
 //
 // These constants are the hard backstops behind the dollar-based budget

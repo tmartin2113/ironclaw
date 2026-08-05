@@ -27,7 +27,7 @@ use crate::secrets::SecretsStore;
 use crate::tools::tool::{
     ApprovalRequirement, EngineCompatibility, Tool, ToolError, ToolOutput, require_str,
 };
-use ironclaw_common::AppEvent;
+use ironclaw_common::{AppEvent, MAX_WORKER_ITERATIONS, MIN_WORKER_ITERATIONS};
 
 /// Lazy scheduler reference, filled after Agent::new creates the Scheduler.
 ///
@@ -920,7 +920,9 @@ impl Tool for CreateJobTool {
             props.insert("max_iterations".into(), serde_json::json!({
                 "type": "integer",
                 "description": "Maximum number of agent loop iterations for the worker. \
-                                Defaults to 50, capped at 500. Use lower values for simple tasks."
+                                Defaults to 50, minimum 2, capped at 500. Use lower values for \
+                                simple tasks, but never 1 — the worker needs one iteration to act \
+                                and another to observe the result and finish, so 1 always fails."
             }));
             let modes = self.available_modes();
             if modes.len() > 1 {
@@ -1056,7 +1058,9 @@ impl Tool for CreateJobTool {
                 None => None,
             };
             let max_iterations: Option<u32> = match params.get("max_iterations") {
-                Some(v) if v.is_u64() || v.is_i64() => v.as_u64().map(|n| n.clamp(1, 500) as u32),
+                Some(v) if v.is_u64() || v.is_i64() => v.as_u64().map(|n| {
+                    n.clamp(MIN_WORKER_ITERATIONS as u64, MAX_WORKER_ITERATIONS as u64) as u32
+                }),
                 Some(_) => {
                     tracing::warn!("max_iterations parameter is not a number — ignoring");
                     None

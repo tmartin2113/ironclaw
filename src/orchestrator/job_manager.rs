@@ -16,7 +16,7 @@ use crate::error::OrchestratorError;
 use crate::orchestrator::auth::{CredentialGrant, TokenStore};
 use crate::sandbox::connect_docker;
 
-use ironclaw_common::MAX_WORKER_ITERATIONS;
+use ironclaw_common::{MAX_WORKER_ITERATIONS, MIN_WORKER_ITERATIONS};
 
 /// Which mode a sandbox container runs in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,7 +54,8 @@ pub struct JobCreationParams {
     /// Optional filter: which MCP servers to mount into the container.
     /// `None` = full master config, `Some([])` = no MCP, `Some(["name"])` = filtered.
     pub mcp_servers: Option<Vec<String>>,
-    /// Optional cap on worker agent loop iterations (clamped to 1..=500 server-side).
+    /// Optional cap on worker agent loop iterations (clamped to 2..=500 server-side;
+    /// 1 is un-completable — see `MIN_WORKER_ITERATIONS`).
     pub max_iterations: Option<u32>,
     /// ACP agent definition to inject into ACP-mode containers.
     pub acp_agent: Option<crate::config::acp::AcpAgentConfig>,
@@ -495,7 +496,7 @@ impl ContainerJobManager {
         if let Some(iters) = max_iterations
             && mode == JobMode::Worker
         {
-            let capped = iters.clamp(1, MAX_WORKER_ITERATIONS);
+            let capped = iters.clamp(MIN_WORKER_ITERATIONS, MAX_WORKER_ITERATIONS);
             env_vec.push(format!("IRONCLAW_MAX_ITERATIONS={}", capped));
         }
 
@@ -1382,11 +1383,29 @@ mod tests {
 
     #[test]
     fn test_server_side_max_iterations_clamp() {
-        // Verify the server-side clamp uses the same constant as worker/job.rs
+        // Verify the server-side clamp uses the shared floor + ceiling constants
+        // (a 1-iteration budget is un-completable — see MIN_WORKER_ITERATIONS).
         let source = include_str!("job_manager.rs");
         assert!(
-            source.contains("iters.clamp(1, MAX_WORKER_ITERATIONS)"),
-            "create_job_inner must clamp max_iterations server-side using MAX_WORKER_ITERATIONS"
+            source.contains("iters.clamp(MIN_WORKER_ITERATIONS, MAX_WORKER_ITERATIONS)"),
+            "create_job_inner must clamp max_iterations server-side to [MIN_WORKER_ITERATIONS, MAX_WORKER_ITERATIONS]"
+        );
+    }
+
+    #[test]
+    fn server_side_clamp_floors_uncompletable_budget() {
+        // A caller-supplied max_iterations of 1 (or 0) is structurally
+        // un-completable; the clamp must raise it to the minimum viable budget.
+        assert_eq!(1u32.clamp(MIN_WORKER_ITERATIONS, MAX_WORKER_ITERATIONS), 2);
+        assert_eq!(0u32.clamp(MIN_WORKER_ITERATIONS, MAX_WORKER_ITERATIONS), 2);
+        // Legitimate values pass through unchanged; the ceiling still holds.
+        assert_eq!(
+            10u32.clamp(MIN_WORKER_ITERATIONS, MAX_WORKER_ITERATIONS),
+            10
+        );
+        assert_eq!(
+            9_999u32.clamp(MIN_WORKER_ITERATIONS, MAX_WORKER_ITERATIONS),
+            MAX_WORKER_ITERATIONS
         );
     }
 
