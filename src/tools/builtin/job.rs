@@ -919,10 +919,13 @@ impl Tool for CreateJobTool {
             }));
             props.insert("max_iterations".into(), serde_json::json!({
                 "type": "integer",
-                "description": "Maximum number of agent loop iterations for the worker. \
-                                Defaults to 50, minimum 2, capped at 500. Use lower values for \
-                                simple tasks, but never 1 — the worker needs one iteration to act \
-                                and another to observe the result and finish, so 1 always fails."
+                "description": "Safety cap on the worker's agent-loop iterations — it only bounds \
+                                runaway loops. The loop EXITS as soon as the task is done, so a \
+                                lower value never speeds up a simple task; it only risks cutting the \
+                                task short before it can finish (the worker needs at least one \
+                                iteration to act and another to observe the result and reply). You \
+                                almost never need to set this — leave it unset to use the default of \
+                                50. Minimum 2, maximum 500."
             }));
             let modes = self.available_modes();
             if modes.len() > 1 {
