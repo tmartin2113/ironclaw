@@ -728,6 +728,12 @@ impl Scheduler {
             manager,
         } = prep;
         let context_manager = self.context_manager.clone();
+        // The store handle lets the supervisor persist the job's TERMINAL status
+        // to `agent_jobs`. `update_context` only mutates the in-memory JobContext;
+        // without a matching `update_job_status`, a finished container job's DB
+        // row stays `running` forever (until a restart's cleanup flips it to
+        // `interrupted`), so a successful contained job surfaces as Failed.
+        let store = self.store.clone();
         // Wall-clock deadline is the H9 safety net (reap a hung/crashed worker so
         // it can't hold a scheduler slot forever). A container worker legitimately
         // takes far longer than a host job: image startup + a full agentic loop +
@@ -776,6 +782,17 @@ impl Scheduler {
                         tracing::warn!(job_id = %job_id, "failed to persist Failed state after container create failure: {update_err}");
                     }
                 }
+                // Persist the terminal status to agent_jobs too (in-memory context
+                // alone leaves the DB row `running`).
+                if let Some(store) = &store {
+                    let reason = format!("container create failed: {e}");
+                    if let Err(e2) = store
+                        .update_job_status(job_id, JobState::Failed, Some(reason.as_str()))
+                        .await
+                    {
+                        tracing::warn!(job_id = %job_id, "failed to persist Failed to agent_jobs after container create failure: {e2}");
+                    }
+                }
                 return;
             }
 
@@ -808,9 +825,7 @@ impl Scheduler {
                             .map(|r| r.success);
                         match supervisor_poll_outcome(state, completion_success, started.elapsed(), job_timeout) {
                             SupervisorOutcome::Finish(final_state, reason) => {
-                                // Finalize in the store; a dropped finalize would
-                                // leave the job InProgress with no trace, so log
-                                // both the lookup and any transition error.
+                                // Update the in-memory JobContext...
                                 match context_manager
                                     .update_context(job_id, |c| {
                                         c.transition_to(final_state, Some(reason.clone()))
@@ -823,6 +838,23 @@ impl Scheduler {
                                     }
                                     Err(update_err) => {
                                         tracing::warn!(job_id = %job_id, "failed to persist finalize state for container job: {update_err}");
+                                    }
+                                }
+                                // ...and PERSIST the terminal status to the store
+                                // (agent_jobs). Without this the DB row stays
+                                // `running` and a restart flips it to `interrupted`
+                                // ("Process restarted"), surfacing a successful
+                                // contained job as Failed. Mirrors the host path.
+                                if let Some(store) = &store {
+                                    if let Err(e) = store
+                                        .update_job_status(
+                                            job_id,
+                                            final_state,
+                                            Some(reason.as_str()),
+                                        )
+                                        .await
+                                    {
+                                        tracing::warn!(job_id = %job_id, "failed to persist container job terminal status to agent_jobs: {e}");
                                     }
                                 }
                                 // Always tear the container down — on a timeout the
@@ -1881,6 +1913,27 @@ mod tests {
         assert!( // safety: test-only assertion
             result.is_ok(),
             "stringified boolean should normalize before approval: {result:?}"
+        );
+    }
+
+    #[test]
+    fn container_supervisor_persists_terminal_status_to_store() {
+        // Regression: the container-job supervisor previously finalized only the
+        // in-memory JobContext (update_context) and never wrote the terminal
+        // status to the store, so finished container jobs stayed `running` in
+        // agent_jobs — a restart then flipped them to `interrupted`, surfacing a
+        // successful contained job as Failed. Both container-supervisor terminal
+        // exits (normal finish + container-create failure) must persist via
+        // store.update_job_status, in addition to the host-path cancel call.
+        // Source-asserted: the full spawned supervisor + container-manager path
+        // is impractical to unit-test.
+        let src = include_str!("scheduler.rs");
+        let calls = src.matches(".update_job_status(").count();
+        assert!(
+            calls >= 3,
+            "expected >=3 store persist calls in scheduler.rs (host cancel + \
+             container finish + container create-failure); found {calls} — a \
+             container-supervisor terminal site may have stopped persisting"
         );
     }
 }
