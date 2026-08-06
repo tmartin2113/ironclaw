@@ -917,16 +917,15 @@ impl Tool for CreateJobTool {
                                 If omitted, the full master config is mounted. If empty, no MCP servers \
                                 are available. Only effective when MCP_PER_JOB_ENABLED=true."
             }));
-            props.insert("max_iterations".into(), serde_json::json!({
-                "type": "integer",
-                "description": "Safety cap on the worker's agent-loop iterations — it only bounds \
-                                runaway loops. The loop EXITS as soon as the task is done, so a \
-                                lower value never speeds up a simple task; it only risks cutting the \
-                                task short before it can finish (the worker needs at least one \
-                                iteration to act and another to observe the result and reply). You \
-                                almost never need to set this — leave it unset to use the default of \
-                                50. Minimum 2, maximum 500."
-            }));
+            // max_iterations is deliberately NOT exposed to the model. It is a
+            // runaway-loop safety cap, not a task tuning knob — the loop exits as
+            // soon as the task is done, so a low value only risks cutting a job
+            // short (reported as Failed) with zero upside. The model consistently
+            // set it too low (e.g. 1) when it was advertised, false-failing
+            // otherwise-successful contained jobs. Omitting it means model-created
+            // jobs always get the safe default (50, IRONCLAW_MAX_ITERATIONS).
+            // Non-model callers (orchestrator API / web restart) still set it via
+            // create_job_inner, clamped to [MIN_WORKER_ITERATIONS, MAX_WORKER_ITERATIONS].
             let modes = self.available_modes();
             if modes.len() > 1 {
                 props.insert(
