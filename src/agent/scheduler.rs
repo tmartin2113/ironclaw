@@ -845,17 +845,16 @@ impl Scheduler {
                                 // `running` and a restart flips it to `interrupted`
                                 // ("Process restarted"), surfacing a successful
                                 // contained job as Failed. Mirrors the host path.
-                                if let Some(store) = &store {
-                                    if let Err(e) = store
+                                if let Some(store) = &store
+                                    && let Err(e) = store
                                         .update_job_status(
                                             job_id,
                                             final_state,
                                             Some(reason.as_str()),
                                         )
                                         .await
-                                    {
-                                        tracing::warn!(job_id = %job_id, "failed to persist container job terminal status to agent_jobs: {e}");
-                                    }
+                                {
+                                    tracing::warn!(job_id = %job_id, "failed to persist container job terminal status to agent_jobs: {e}");
                                 }
                                 // Always tear the container down — on a timeout the
                                 // worker is still running and MUST be killed, not
