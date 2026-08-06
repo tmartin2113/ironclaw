@@ -412,19 +412,10 @@ async fn job_event_handler(
             // fall back to `Failed` (not `Completed`) on unknown values
             // so a mis-labeled container run cannot silently register
             // as success.
-            let raw_status = payload
-                .data
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let status = raw_status.parse::<JobResultStatus>().unwrap_or_else(|_| {
-                tracing::warn!(
-                    job_id = %job_id,
-                    raw_status = %raw_status,
-                    "unknown job result status from container; defaulting to Failed"
-                );
-                JobResultStatus::Failed
-            });
+            // Container workers emit `{"success": bool, ...}`; the boolean is
+            // authoritative. Reading a `status` string workers never send is what
+            // made every container job register Failed. See `from_result_payload`.
+            let status = JobResultStatus::from_result_payload(&payload.data);
             AppEvent::JobResult {
                 job_id: job_id_str,
                 status,

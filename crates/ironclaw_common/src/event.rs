@@ -38,6 +38,31 @@ impl JobResultStatus {
         matches!(self, Self::Completed)
     }
 
+    /// Derive the result status from a worker/container `result` event payload.
+    ///
+    /// Workers emit `{"success": bool, "message": ...}`, so the boolean is the
+    /// authoritative signal and is preferred. A legacy `status` string is
+    /// accepted as a fallback. Anything unclear (neither present, or an unknown
+    /// status) fails **closed** to `Failed` so a mis-labeled run cannot silently
+    /// register as success.
+    ///
+    /// Regression: consumer sites previously read only a `status` string, which
+    /// workers never send — so every container job defaulted to `Failed` even
+    /// when it succeeded.
+    pub fn from_result_payload(data: &serde_json::Value) -> Self {
+        if let Some(success) = data.get("success").and_then(|v| v.as_bool()) {
+            return if success {
+                Self::Completed
+            } else {
+                Self::Failed
+            };
+        }
+        data.get("status")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(Self::Failed)
+    }
+
     /// Canonical wire-format string (snake_case), stable for log lines
     /// and user-facing messages.
     pub fn as_str(&self) -> &'static str {
@@ -1230,5 +1255,43 @@ mod tests {
         assert!(JobResultStatus::Completed.is_success());
         assert!(!JobResultStatus::Failed.is_success());
         assert!(!JobResultStatus::Cancelled.is_success());
+    }
+
+    #[test]
+    fn from_result_payload_prefers_success_bool() {
+        use serde_json::json;
+        // Workers emit `success` (bool) — the authoritative signal.
+        assert_eq!(
+            JobResultStatus::from_result_payload(&json!({"success": true, "message": "ok"})),
+            JobResultStatus::Completed,
+            "success:true must map to Completed (regression: previously defaulted to Failed)"
+        );
+        assert_eq!(
+            JobResultStatus::from_result_payload(&json!({"success": false, "message": "boom"})),
+            JobResultStatus::Failed
+        );
+        // Legacy `status` string still works as a fallback.
+        assert_eq!(
+            JobResultStatus::from_result_payload(&json!({"status": "completed"})),
+            JobResultStatus::Completed
+        );
+        assert_eq!(
+            JobResultStatus::from_result_payload(&json!({"status": "stuck"})),
+            JobResultStatus::Stuck
+        );
+        // Fail closed: neither field, or an unknown status → Failed.
+        assert_eq!(
+            JobResultStatus::from_result_payload(&json!({"message": "no status"})),
+            JobResultStatus::Failed
+        );
+        assert_eq!(
+            JobResultStatus::from_result_payload(&json!({"status": "garbage"})),
+            JobResultStatus::Failed
+        );
+        // success bool wins even if a conflicting status string is present.
+        assert_eq!(
+            JobResultStatus::from_result_payload(&json!({"success": true, "status": "failed"})),
+            JobResultStatus::Completed
+        );
     }
 }
