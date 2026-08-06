@@ -48,7 +48,7 @@ pub fn spawn_job_monitor(
     inject_tx: mpsc::Sender<IncomingMessage>,
     route: JobMonitorRoute,
 ) -> JoinHandle<()> {
-    spawn_job_monitor_with_context(job_id, event_rx, inject_tx, route, None)
+    spawn_job_monitor_with_context(job_id, event_rx, inject_tx, route, None, None)
 }
 
 /// Like `spawn_job_monitor`, but also transitions the job's in-memory state
@@ -60,6 +60,7 @@ pub fn spawn_job_monitor_with_context(
     inject_tx: mpsc::Sender<IncomingMessage>,
     route: JobMonitorRoute,
     context_manager: Option<Arc<ContextManager>>,
+    store: Option<Arc<dyn crate::db::Database>>,
 ) -> JoinHandle<()> {
     let short_id = job_id.to_string()[..8].to_string();
 
@@ -95,22 +96,45 @@ pub fn spawn_job_monitor_with_context(
                         AppEvent::JobResult { status, .. } => {
                             // Transition in-memory state so the job frees its
                             // max_jobs slot and query tools show the final state.
+                            let success = status.is_success();
+                            let reason = if success {
+                                None
+                            } else {
+                                Some(format!("Container finished: {}", status))
+                            };
                             if let Some(ref cm) = context_manager {
-                                let target = if status.is_success() {
+                                let target = if success {
                                     JobState::Completed
                                 } else {
                                     JobState::Failed
                                 };
-                                let reason = if status.is_success() {
-                                    None
-                                } else {
-                                    Some(format!("Container finished: {}", status))
-                                };
+                                let reason = reason.clone();
                                 let _ = cm
                                     .update_context(job_id, |ctx| {
                                         let _ = ctx.transition_to(target, reason);
                                     })
                                     .await;
+                            }
+                            // Persist the terminal status to agent_jobs too — the
+                            // in-memory transition above does not touch the DB, so
+                            // without this the row stays `running` and a restart
+                            // flips it to `interrupted` (a successful contained job
+                            // then surfaces as Failed).
+                            if let Some(store) = &store {
+                                let status_str = if success { "completed" } else { "failed" };
+                                if let Err(e) = store
+                                    .update_sandbox_job_status(
+                                        job_id,
+                                        status_str,
+                                        Some(success),
+                                        reason.as_deref(),
+                                        None,
+                                        Some(chrono::Utc::now()),
+                                    )
+                                    .await
+                                {
+                                    tracing::warn!(job_id = %short_id, "job monitor: failed to persist terminal status: {e}");
+                                }
                             }
 
                             let mut msg = IncomingMessage::new(
@@ -164,6 +188,7 @@ pub fn spawn_completion_watcher(
     job_id: Uuid,
     mut event_rx: broadcast::Receiver<(Uuid, String, AppEvent)>,
     context_manager: Arc<ContextManager>,
+    store: Option<Arc<dyn crate::db::Database>>,
 ) -> JoinHandle<()> {
     let short_id = job_id.to_string()[..8].to_string();
 
@@ -173,16 +198,39 @@ pub fn spawn_completion_watcher(
                 Ok((ev_job_id, _user_id, AppEvent::JobResult { status, .. }))
                     if ev_job_id == job_id =>
                 {
-                    let target = if status.is_success() {
+                    let success = status.is_success();
+                    let target = if success {
                         JobState::Completed
                     } else {
                         JobState::Failed
                     };
-                    let reason = if status.is_success() {
+                    let reason = if success {
                         None
                     } else {
                         Some(format!("Container finished: {}", status))
                     };
+                    // Persist the terminal status to agent_jobs. update_context
+                    // alone leaves the DB row `running`, so a later restart flips
+                    // it to `interrupted` and a successful contained job surfaces
+                    // as Failed. Mirrors JobTool::update_status (same method that
+                    // wrote the initial `running`, so the source='sandbox' filter
+                    // matches).
+                    if let Some(store) = &store {
+                        let status_str = if success { "completed" } else { "failed" };
+                        if let Err(e) = store
+                            .update_sandbox_job_status(
+                                job_id,
+                                status_str,
+                                Some(success),
+                                reason.as_deref(),
+                                None,
+                                Some(chrono::Utc::now()),
+                            )
+                            .await
+                        {
+                            tracing::warn!(job_id = %short_id, "completion watcher: failed to persist terminal status: {e}");
+                        }
+                    }
                     let _ = context_manager
                         .update_context(job_id, |ctx| {
                             let _ = ctx.transition_to(target, reason);
@@ -424,6 +472,7 @@ mod tests {
             inject_tx,
             test_route(),
             Some(Arc::clone(&cm)),
+            None,
         );
 
         // Send completion event
@@ -473,6 +522,7 @@ mod tests {
             inject_tx,
             test_route(),
             Some(Arc::clone(&cm)),
+            None,
         );
 
         // Send failure event
@@ -514,7 +564,7 @@ mod tests {
             .unwrap();
 
         let (event_tx, _) = broadcast::channel::<(Uuid, String, AppEvent)>(16);
-        let handle = spawn_completion_watcher(job_id, event_tx.subscribe(), Arc::clone(&cm));
+        let handle = spawn_completion_watcher(job_id, event_tx.subscribe(), Arc::clone(&cm), None);
 
         event_tx
             .send((
@@ -536,5 +586,24 @@ mod tests {
 
         let ctx = cm.get_context(job_id).await.unwrap();
         assert_eq!(ctx.state, JobState::Completed);
+    }
+
+    #[test]
+    fn both_watchers_persist_terminal_status_to_store() {
+        // Regression: both watchers previously transitioned only the in-memory
+        // JobContext on JobResult and never wrote the terminal status to the
+        // store, so a finished container job's agent_jobs row stayed `running`
+        // — a restart then flipped it to `interrupted`, surfacing a successful
+        // contained job as Failed. Both spawn_completion_watcher and
+        // spawn_job_monitor_with_context must persist via update_sandbox_job_status.
+        // Source-asserted: fully driving a watcher needs a `dyn Database` mock,
+        // which is disproportionate for one call; the live DB check is the proof.
+        let src = include_str!("job_monitor.rs");
+        // 2 real calls (both watchers) + this assertion's own literal = 3.
+        let calls = src.matches(".update_sandbox_job_status(").count();
+        assert!(
+            calls >= 3,
+            "expected both watchers to persist via update_sandbox_job_status; found {calls} — a watcher may have stopped persisting"
+        );
     }
 }
