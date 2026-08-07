@@ -5482,15 +5482,22 @@ async fn await_thread_outcome(
         }
     };
 
+    // Broadcast the terminal AppEvent::Response on ANY completion so the gateway
+    // SSE always closes. A thread that completes with `response: None` — it did
+    // its work (e.g. a tool action) but produced no closing text, which the
+    // model routinely does after a pure tool turn — previously matched only the
+    // `Some` arm, emitted nothing, and left the /v1/responses stream open until
+    // the client wall-clocked (the dispatch-then-hang that drove retry churn on
+    // already-applied writes). Empty content is fine: any accumulated stream
+    // chunks still render, and a run that forwarded zero events is caught
+    // separately as an empty-stream failure by the adapter.
     if let Some(ref sse) = state.sse
-        && let ThreadOutcome::Completed {
-            response: Some(ref text),
-        } = outcome
+        && let ThreadOutcome::Completed { response } = &outcome
     {
         sse.broadcast_for_user(
             &message.user_id,
             AppEvent::Response {
-                content: text.clone(),
+                content: response.clone().unwrap_or_default(),
                 thread_id: thread_id.to_string(),
             },
         );
