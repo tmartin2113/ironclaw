@@ -5311,6 +5311,29 @@ async fn fire_event_missions_for_message(
     }
 }
 
+/// The terminal SSE text to broadcast as `AppEvent::Response` for a thread
+/// outcome, or `None` when the outcome broadcasts its own terminal event
+/// elsewhere or is not terminal. This guarantees the `/v1/responses` streaming
+/// worker always receives a terminal event instead of waiting the 600s
+/// `RESPONSE_TIMEOUT`:
+/// - `Completed` → the response text (empty string if the model produced none
+///   after a pure tool turn);
+/// - `MaxIterations` → the cap message (a reasoning-light doer that narrated
+///   without a `FINAL()`/action — the dispatch-then-hang root cause);
+/// - `Stopped` → empty (interrupted by signal);
+/// - `Failed` → `None` (its match arm broadcasts `AppEvent::Error` itself);
+/// - `GatePaused` / anything else → `None` (not a terminal completion).
+fn terminal_response_content(outcome: &ThreadOutcome) -> Option<String> {
+    match outcome {
+        ThreadOutcome::Completed { response } => Some(response.clone().unwrap_or_default()),
+        ThreadOutcome::MaxIterations => {
+            Some("Reached maximum iterations without completing.".to_string())
+        }
+        ThreadOutcome::Stopped => Some(String::new()),
+        _ => None,
+    }
+}
+
 async fn await_thread_outcome(
     agent: &Agent,
     state: &EngineState,
@@ -5482,22 +5505,30 @@ async fn await_thread_outcome(
         }
     };
 
-    // Broadcast the terminal AppEvent::Response on ANY completion so the gateway
-    // SSE always closes. A thread that completes with `response: None` — it did
-    // its work (e.g. a tool action) but produced no closing text, which the
-    // model routinely does after a pure tool turn — previously matched only the
-    // `Some` arm, emitted nothing, and left the /v1/responses stream open until
-    // the client wall-clocked (the dispatch-then-hang that drove retry churn on
-    // already-applied writes). Empty content is fine: any accumulated stream
-    // chunks still render, and a run that forwarded zero events is caught
-    // separately as an empty-stream failure by the adapter.
+    // Broadcast a terminal AppEvent on every non-gate, non-Failed completion so
+    // the gateway SSE always closes promptly. Three shapes previously emitted
+    // nothing to SSE subscribers and left the /v1/responses streaming worker to
+    // wait the full RESPONSE_TIMEOUT (600s) — the dispatch-then-hang that drove
+    // retry churn on already-applied writes:
+    //   - `Completed { response: None }`: did tool work but produced no closing
+    //     text (routine after a pure tool turn).
+    //   - `MaxIterations`: a reasoning-light doer that narrates without a FINAL()
+    //     or action iterates to the cap. This is the primary source of the
+    //     41×600s loop the stack-check found — the turn never terminated the
+    //     stream, so the adapter only failed it on the gateway's 600s dead-end.
+    //   - `Stopped`: interrupted by signal.
+    // `Failed` already broadcasts `AppEvent::Error` in its match arm below, and
+    // `GatePaused` is a live gate (not terminal) — both are excluded here. Empty
+    // content is fine: accumulated stream chunks still render, and a run that
+    // forwarded zero events / made no tool calls is caught separately by the
+    // adapter's guards.
     if let Some(ref sse) = state.sse
-        && let ThreadOutcome::Completed { response } = &outcome
+        && let Some(content) = terminal_response_content(&outcome)
     {
         sse.broadcast_for_user(
             &message.user_id,
             AppEvent::Response {
-                content: response.clone().unwrap_or_default(),
+                content,
                 thread_id: thread_id.to_string(),
             },
         );
@@ -8092,6 +8123,40 @@ mod tests {
     // these assert that the router arm (log + sanitize + wrap) is
     // actually wired up — per the "Test Through the Caller" rule.
     // ──────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn terminal_response_content_closes_stream_for_non_failed_completions() {
+        // Regression for the 600s dispatch-then-hang: MaxIterations and Stopped
+        // previously broadcast nothing, so the /v1/responses worker waited the
+        // full RESPONSE_TIMEOUT. All three of these must yield a terminal event.
+        assert_eq!(
+            terminal_response_content(&ThreadOutcome::Completed {
+                response: Some("done".to_string()),
+            }),
+            Some("done".to_string()),
+        );
+        assert_eq!(
+            terminal_response_content(&ThreadOutcome::Completed { response: None }),
+            Some(String::new()),
+        );
+        assert_eq!(
+            terminal_response_content(&ThreadOutcome::MaxIterations),
+            Some("Reached maximum iterations without completing.".to_string()),
+        );
+        assert_eq!(
+            terminal_response_content(&ThreadOutcome::Stopped),
+            Some(String::new()),
+        );
+        // Failed broadcasts its own AppEvent::Error, so this helper must NOT also
+        // emit a Response for it (would double-render on the chat surface).
+        assert_eq!(
+            terminal_response_content(&ThreadOutcome::Failed {
+                error: "boom".to_string(),
+                debug_detail: None,
+            }),
+            None,
+        );
+    }
 
     #[test]
     fn failed_thread_outcome_hides_python_traceback_from_user() {

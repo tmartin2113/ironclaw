@@ -1498,7 +1498,7 @@ async fn handle_streaming(
 ) -> Result<Response, ApiError> {
     let event_stream = state
         .sse
-        .subscribe_raw(Some(user_id), false)
+        .subscribe_raw(Some(user_id.clone()), false)
         .ok_or_else(|| {
             api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1512,7 +1512,12 @@ async fn handle_streaming(
     // Use a channel to bridge the spawned task and the SSE stream.
     let (tx, rx) = tokio::sync::mpsc::channel::<Event>(64);
 
+    // `state` + `user_id` are threaded into the worker so it can interrupt the
+    // running engine thread if the client disconnects mid-turn (see the
+    // `tx.closed()` arm in `streaming_worker`).
     tokio::spawn(streaming_worker(
+        Arc::clone(&state),
+        user_id,
         tx,
         event_stream,
         resp_id,
@@ -1536,8 +1541,46 @@ async fn handle_streaming(
     Ok(resp)
 }
 
+/// Deliver an interrupt for `thread_id`'s conversation to the agent loop when
+/// the SSE client has gone away. Routed as a `/interrupt` message on the same
+/// `gateway`/`user_id` conversation, which the loop parses to
+/// `Submission::Interrupt` → `bridge::handle_interrupt` → `stop_thread`, so the
+/// engine's orchestrator halts at its next `__check_signals__()` instead of
+/// continuing to make LLM calls. Best-effort: failures are logged only.
+async fn interrupt_disconnected_thread(state: &GatewayState, user_id: &str, thread_id: &str) {
+    tracing::debug!(
+        thread_id = %thread_id,
+        "responses SSE client disconnected mid-turn; interrupting agent thread"
+    );
+    let interrupt = crate::channels::web::util::web_incoming_message_with_metadata(
+        "gateway",
+        user_id,
+        "/interrupt",
+        Some(thread_id),
+        serde_json::json!({
+            "thread_id": thread_id,
+            "user_id": user_id,
+            "source": "responses_api_disconnect",
+        }),
+    );
+    if let Err((status, _)) = send_to_agent(state, interrupt).await {
+        tracing::debug!(
+            thread_id = %thread_id,
+            %status,
+            "failed to deliver disconnect interrupt to agent loop"
+        );
+    }
+}
+
 /// Background task that reads `AppEvent`s and sends SSE `Event`s to the client.
+///
+/// If the SSE client disconnects before the turn finishes (e.g. Paperclip
+/// aborts at its own timeout), the worker interrupts the running engine thread
+/// so it stops consuming the single-GPU model instead of orphaning the run and
+/// starving the next request. `state`/`user_id` exist solely for that path.
 async fn streaming_worker(
+    state: Arc<GatewayState>,
+    user_id: String,
     tx: tokio::sync::mpsc::Sender<Event>,
     event_stream: impl Stream<Item = AppEvent> + Send + Unpin,
     resp_id: String,
@@ -1562,13 +1605,16 @@ async fn streaming_worker(
         }
     }
 
-    // Emit response.created
+    // Emit response.created. A failure here means the client was already gone
+    // before the first frame — interrupt the just-spawned engine thread rather
+    // than orphan it.
     let initial = in_progress_response(&resp_id, &model);
     if !emit(
         &tx,
         "response.created",
         &ResponseStreamEvent::ResponseCreated { response: initial },
     ) {
+        interrupt_disconnected_thread(&state, &user_id, &thread_id).await;
         return;
     }
 
@@ -1585,6 +1631,15 @@ async fn streaming_worker(
                 Some(e) => e,
                 None => break,
             },
+            // Client disconnected before the turn finished. Interrupt the
+            // engine thread (cooperative `ThreadSignal::Stop`, observed by the
+            // orchestrator's next `__check_signals__()`) so it stops making LLM
+            // calls, rather than orphaning a run that keeps the GPU busy and
+            // starves the next request.
+            () = tx.closed() => {
+                interrupt_disconnected_thread(&state, &user_id, &thread_id).await;
+                return;
+            }
             () = &mut timeout => {
                 acc.failed = true;
                 let resp = acc.finish();
@@ -2585,6 +2640,8 @@ mod tests {
         // Drive the worker on a background task so we can feed it
         // synchronously from the test body.
         let worker = tokio::spawn(streaming_worker(
+            crate::channels::web::test_helpers::TestGatewayBuilder::new().build(),
+            "test-user".to_string(),
             out_tx,
             input_stream,
             "resp_stream_test".to_string(),
@@ -2762,6 +2819,8 @@ mod tests {
         let (out_tx, out_rx) = tokio::sync::mpsc::channel::<axum::response::sse::Event>(16);
 
         let worker = tokio::spawn(streaming_worker(
+            crate::channels::web::test_helpers::TestGatewayBuilder::new().build(),
+            "test-user".to_string(),
             out_tx,
             input_stream,
             "resp_agent_tool".to_string(),
@@ -2837,6 +2896,8 @@ mod tests {
         let (out_tx, out_rx) = tokio::sync::mpsc::channel::<axum::response::sse::Event>(16);
 
         let worker = tokio::spawn(streaming_worker(
+            crate::channels::web::test_helpers::TestGatewayBuilder::new().build(),
+            "test-user".to_string(),
             out_tx,
             ReceiverStream::new(input_rx),
             "resp_empty_test".to_string(),
@@ -2905,6 +2966,69 @@ mod tests {
             added_count >= 1,
             "expected at least one output_item.added (from the StreamChunk), got: {event_types:?}"
         );
+    }
+
+    /// When the SSE client disconnects before the turn finishes, the worker
+    /// must interrupt the running engine thread (deliver `/interrupt` to the
+    /// agent loop) rather than orphan the run and keep the GPU busy.
+    #[tokio::test]
+    async fn streaming_worker_interrupts_agent_on_client_disconnect() {
+        use tokio_stream::wrappers::ReceiverStream;
+
+        let thread_id = "thread-disconnect-test".to_string();
+        let user_id = "worker-user".to_string();
+
+        // Capture what the worker forwards to the agent loop.
+        let (msg_tx, mut msg_rx) = tokio::sync::mpsc::channel::<IncomingMessage>(4);
+        let state = crate::channels::web::test_helpers::TestGatewayBuilder::new()
+            .msg_tx(msg_tx)
+            .build();
+
+        // Turn never completes: the input stream stays pending (sender kept
+        // alive, no events), so the only exit is the disconnect arm.
+        let (_input_tx, input_rx) = tokio::sync::mpsc::channel::<AppEvent>(1);
+        let input_stream = ReceiverStream::new(input_rx);
+
+        // Dropping the SSE output receiver simulates the client disconnecting.
+        let (out_tx, out_rx) = tokio::sync::mpsc::channel::<axum::response::sse::Event>(4);
+
+        let worker = tokio::spawn(streaming_worker(
+            state,
+            user_id.clone(),
+            out_tx,
+            input_stream,
+            "resp_disconnect".to_string(),
+            "test-model".to_string(),
+            thread_id.clone(),
+        ));
+
+        // Wait until the worker has emitted `response.created` and is parked in
+        // the select loop (past the initial-emit guard), so dropping the
+        // receiver exercises the mid-turn disconnect arm, not the early-return.
+        let mut out_rx = out_rx;
+        // We only need to confirm the first frame arrived (worker is parked past
+        // the initial emit); the frame itself is a #[must_use] Event we discard.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), out_rx.recv())
+            .await
+            .expect("worker should emit response.created")
+            .expect("first SSE frame should be present");
+
+        // Client goes away mid-turn.
+        drop(out_rx);
+
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), msg_rx.recv())
+            .await
+            .expect("worker should deliver an interrupt within the timeout")
+            .expect("interrupt message should be present");
+        assert_eq!(delivered.content, "/interrupt");
+        assert_eq!(delivered.channel, "gateway");
+        assert_eq!(delivered.user_id, user_id);
+
+        // Worker returns after interrupting.
+        tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+            .await
+            .expect("worker should return promptly after disconnect")
+            .expect("worker task should not panic");
     }
 
     #[test]
