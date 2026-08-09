@@ -892,12 +892,20 @@ def run_loop(context, goal, actions, state, config):
             # correctly reflects whether the tool-intent nudge fired this turn.
             # If tool-intent nudge fired and exhausted its budget, consecutive_nudges > 0
             # and the obligation is skipped. The reset happens after.
-            available_actions = __get_actions__()
+            # `__get_actions__()` is a host call that reconciles leases and
+            # enumerates available actions — including a live MCP `tools/list`
+            # refresh that can BLOCK if an MCP session is unresponsive. Its result
+            # is only needed for the obligation nudge below, so gate it behind the
+            # cheap obligation predicates and rely on `and` short-circuiting. Calling
+            # it unconditionally here parked the VM for the full RESPONSE_TIMEOUT when
+            # an empty text response followed a completed task (obligation already
+            # resolved, so the nudge never fires) and a downstream MCP query hung —
+            # the "run burns ~470s after the work is done" hang (PRI-196).
             if (obligation_enabled
                     and consecutive_nudges == 0
-                    and len(available_actions) > 0
                     and not state.get("_obligation_resolved", False)
-                    and state.get("_obligation_nudge_count", 0) < max_obligation_nudges):
+                    and state.get("_obligation_nudge_count", 0) < max_obligation_nudges
+                    and len(__get_actions__()) > 0):
                 state["_obligation_nudge_count"] = state.get("_obligation_nudge_count", 0) + 1
                 append_message(
                     working_messages,

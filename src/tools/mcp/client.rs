@@ -748,10 +748,39 @@ impl McpClient {
         if let Some(tools) = self.tools_cache.read().await.as_ref() {
             return Ok(tools.clone());
         }
-        self.initialize().await?;
 
-        let request = McpRequest::list_tools(self.next_request_id());
-        let response = self.send_request(request).await?;
+        // Belt-and-suspenders: bound the uncached fetch (initialize + tools/list,
+        // including any session-reinit or lock acquisition inside) so a wedged MCP
+        // server can never block a caller indefinitely. HTTP transports already cap
+        // the wire request via `HttpMcpTransport::with_timeout`, but a stdio child,
+        // an internal session reinitialization, or a contended lock is not otherwise
+        // bounded — an unbounded tools/list here parked the CodeAct orchestrator VM
+        // (available-actions enumeration) for the full RESPONSE_TIMEOUT (PRI-196).
+        // On timeout we surface an error; callers of `available_actions` omit a
+        // server whose inventory fails rather than propagating, so enumeration
+        // degrades gracefully instead of hanging.
+        let cap = self
+            .server_config
+            .as_ref()
+            .map(|c| c.effective_timeout())
+            .unwrap_or_else(|| std::time::Duration::from_secs(30))
+            + std::time::Duration::from_secs(5);
+        let response = match tokio::time::timeout(cap, async {
+            self.initialize().await?;
+            let request = McpRequest::list_tools(self.next_request_id());
+            self.send_request(request).await
+        })
+        .await
+        {
+            Ok(inner) => inner?,
+            Err(_) => {
+                return Err(ToolError::ExternalService(format!(
+                    "MCP tools/list timed out after {}s for server '{}'",
+                    cap.as_secs(),
+                    self.server_name
+                )));
+            }
+        };
 
         if let Some(error) = response.error {
             return Err(ToolError::ExternalService(format!(
@@ -1835,6 +1864,52 @@ mod tests {
         fn supports_http_features(&self) -> bool {
             self.supports_http
         }
+    }
+
+    /// A transport whose `send` never resolves — models a wedged MCP server.
+    struct HangingTransport;
+
+    #[async_trait]
+    impl McpTransport for HangingTransport {
+        async fn send(
+            &self,
+            _request: &McpRequest,
+            _headers: &HashMap<String, String>,
+        ) -> Result<McpResponse, ToolError> {
+            std::future::pending::<Result<McpResponse, ToolError>>().await
+        }
+        async fn shutdown(&self) -> Result<(), ToolError> {
+            Ok(())
+        }
+        fn supports_http_features(&self) -> bool {
+            false
+        }
+    }
+
+    // Regression (PRI-196): an uncached `list_tools` against a wedged server must
+    // return a bounded timeout error, not hang. Before the fix this parked the
+    // CodeAct orchestrator's available-actions enumeration for the full
+    // RESPONSE_TIMEOUT. `start_paused` auto-advances the fake clock to the timeout
+    // so the test does not wait real seconds.
+    #[tokio::test(start_paused = true)]
+    async fn list_tools_times_out_on_a_wedged_transport() {
+        let config = McpServerConfig::new("wedged", "http://example.test");
+        let client = McpClient::new_with_transport(
+            "wedged",
+            Arc::new(HangingTransport),
+            None,
+            None,
+            "test-user",
+            Some(config),
+        );
+        let err = client
+            .list_tools()
+            .await
+            .expect_err("list_tools must time out, not hang, on a wedged transport");
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected a timeout error, got: {err}"
+        );
     }
 
     /// Mock transport that can return errors and successful responses in a
