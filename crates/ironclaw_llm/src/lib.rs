@@ -498,14 +498,53 @@ fn create_ollama_from_registry(
 
     // Ollama's native /api/chat requires `think: true` to enable extended
     // reasoning for thinking models (Qwen3, DeepSeek-R1, Gemma 4, etc.).
-    // Non-thinking models ignore the parameter harmlessly. This stays the
-    // default-ON value the personal assistant relies on; `with_think_support`
-    // additionally lets a per-request `think` override (from a doer marker)
-    // flip it OFF for that one request without touching the default.
+    // This stays the default-ON value the personal assistant relies on;
+    // `with_think_support` additionally lets a per-request `think` override
+    // (from a doer marker) flip it OFF for that one request without touching
+    // the default.
+    //
+    // The original comment here claimed "non-thinking models ignore the
+    // parameter harmlessly". That is NOT true on current Ollama builds: a model
+    // without the `thinking` capability rejects the request outright with
+    //   400 {"error":"\"<model>\" does not support thinking"}
+    // On this box that silently broke the ENTIRE cheap-LLM lane for ten days
+    // (session summaries, KG extraction, episodic memory, heartbeat) the moment
+    // LLM_CHEAP_MODEL was pointed at a granite model — every granite build
+    // reports only `completion,tools`.
+    //
+    // `unsupported_params` cannot express this: it strips standard completion
+    // params (temperature/max_tokens/stop_sequences) and never sees
+    // `default_additional_params`, which is where `think` lives.
+    //
+    // So: LLM_OLLAMA_NO_THINK_MODELS is a comma-separated list of model names
+    // that must NOT receive the parameter at all. Matching is exact on the
+    // configured model name, so the primary and the cheap worker can differ
+    // even though both are Ollama providers in the same process. Omitted
+    // entirely rather than sent as `think: false`, since it is the presence of
+    // the field that the server rejects.
+    //
+    // LOCAL fork patch — re-apply after any upstream sync.
+    let no_think = std::env::var("LLM_OLLAMA_NO_THINK_MODELS")
+        .ok()
+        .map(|v| {
+            v.split(',')
+                .any(|m| m.trim() == config.model.trim() && !m.trim().is_empty())
+        })
+        .unwrap_or(false);
+
     let adapter = RigAdapter::new(model, &config.model)
-        .with_unsupported_params(config.unsupported_params.clone())
-        .with_additional_params(serde_json::json!({ "think": true }))
-        .with_think_support(true);
+        .with_unsupported_params(config.unsupported_params.clone());
+    let adapter = if no_think {
+        tracing::info!(
+            model = %config.model,
+            "Ollama provider: omitting `think` (listed in LLM_OLLAMA_NO_THINK_MODELS)"
+        );
+        adapter
+    } else {
+        adapter
+            .with_additional_params(serde_json::json!({ "think": true }))
+            .with_think_support(true)
+    };
     Ok(Arc::new(adapter))
 }
 
